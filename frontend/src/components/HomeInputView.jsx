@@ -1,3 +1,4 @@
+import { point } from '../api/routePoints';
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   MapPin,
@@ -55,10 +56,10 @@ const HAZARDS = [
 
 const TRAVEL_TYPES = [
   { id: 'walking', label: 'Walking', sub: 'Footpaths & walkways', icon: Footprints, restricted: false },
-  { id: 'bike', label: 'Bike / Scooty', sub: 'Avoids deep water & potholes', icon: Bike, restricted: false },
+  { id: 'bike', label: 'Bike / Scooty', sub: 'Two-wheeler', icon: Bike, restricted: false },
   { id: 'car', label: 'Car', sub: 'Standard passenger car', icon: Car, restricted: false },
-  { id: 'auto', label: 'Auto Rickshaw', sub: 'Low clearance; avoids dips', icon: Car, restricted: false },
-  { id: 'bus', label: 'Bus', sub: 'Main roads & wide bridges', icon: Truck, restricted: false },
+  { id: 'auto', label: 'Auto Rickshaw', sub: 'Three-wheeler', icon: Car, restricted: false },
+  { id: 'bus', label: 'Bus', sub: 'Passenger bus', icon: Truck, restricted: false },
   { id: 'ambulance', label: 'Ambulance', sub: 'Emergency medical unit', icon: Ambulance, restricted: true },
   { id: 'ndrf_truck', label: 'Rescue Vehicle', sub: 'High-clearance rescue unit', icon: Truck, restricted: true },
 ];
@@ -113,6 +114,8 @@ export default function HomeInputView({
   operatingMode = 'hybrid',
   activeTrip = null,
   onResumeTrip = null,
+  initialTravelMode = 'auto',
+  previousPlan,
   onFindSafeRoute,
   onOpenSOS,
 }) {
@@ -121,14 +124,19 @@ export default function HomeInputView({
 
   const [originQuery, setOriginQuery] = useState('');
   const [showOriginDropdown, setShowOriginDropdown] = useState(false);
-  const [usingLiveGps, setUsingLiveGps] = useState(false);
+  const [usingLiveGps, setUsingLiveGps] = useState(Boolean(previousPlan?.usingLiveGps && userGpsCoords));
+  const lastFix = React.useRef(userGpsCoords);
+  useEffect(() => {
+    if (userGpsCoords && userGpsCoords !== lastFix.current) setUsingLiveGps(true);
+    lastFix.current = userGpsCoords;
+  }, [userGpsCoords]);
 
   const [destQuery, setDestQuery] = useState('');
   const [destFilter, setDestFilter] = useState('all');
   const [showDestDropdown, setShowDestDropdown] = useState(false);
   const [shelters, setShelters] = useState([]);
-  const [customDestCoords, setCustomDestCoords] = useState(null);
-  const [customDestLabel, setCustomDestLabel] = useState('');
+  const [customDestCoords, setCustomDestCoords] = useState(previousPlan?.customDestination ? previousPlan.destCoords : null);
+  const [customDestLabel, setCustomDestLabel] = useState(previousPlan?.customDestination ? previousPlan.destLabel : '');
 
   // Issue 11 & 12: Hazard suggestion + Custom text + Optional DeviceMotion shaking
   const [customHazardText, setCustomHazardText] = useState('');
@@ -140,7 +148,7 @@ export default function HomeInputView({
 
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showAdvancedRouteOptions, setShowAdvancedRouteOptions] = useState(false);
-  const [travelMode, setTravelMode] = useState('auto');
+  const [travelMode, setTravelMode] = useState(initialTravelMode);
   const [formError, setFormError] = useState('');
   const [isRouting, setIsRouting] = useState(false);
 
@@ -313,8 +321,7 @@ export default function HomeInputView({
 
   const handleUseMyGps = async () => {
     setFormError('');
-    setUsingLiveGps(true);
-    await onGeolocate?.();
+    setUsingLiveGps(Boolean(await onGeolocate?.()));
     setShowOriginDropdown(false);
   };
 
@@ -366,11 +373,20 @@ export default function HomeInputView({
       return;
     }
 
+    const start=point(usingLiveGps && userGpsCoords ? userGpsCoords : [selectedOriginNode?.lon,selectedOriginNode?.lat]);
+    const end=point(customDestCoords || [selectedDestNode?.lon,selectedDestNode?.lat]);
+    if (!start || !end || haversineKm(start[1],start[0],end[1],end[0])<0.015) {
+      setFormError('Choose two different locations with valid map coordinates.');
+      return;
+    }
     setIsRouting(true);
     try {
       await onFindSafeRoute?.({
-        originCoords: usingLiveGps && userGpsCoords ? userGpsCoords : null,
-        destCoords: customDestCoords,
+        travelMode,
+        originCoords: start,
+        originLabel: usingLiveGps && userGpsCoords ? 'My Live GPS' : selectedOriginNode?.name,
+        destCoords: end,
+        customDestination: Boolean(customDestCoords),
         destLabel: customDestLabel || selectedDestNode?.name,
         usingLiveGps,
         effectiveHazard,
@@ -665,11 +681,11 @@ export default function HomeInputView({
           </div>
           <div className="h-52 sm:h-64 relative">
             <MapView
-              regionCenter={userGpsCoords || mapCenter}
+              regionCenter={(usingLiveGps && userGpsCoords) || mapCenter}
               userGpsCoords={userGpsCoords}
-              originCoords={selectedOriginNode ? [selectedOriginNode.lon, selectedOriginNode.lat] : null}
+              originCoords={usingLiveGps && userGpsCoords ? userGpsCoords : selectedOriginNode ? [selectedOriginNode.lon, selectedOriginNode.lat] : null}
               destCoords={customDestCoords || (selectedDestNode ? [selectedDestNode.lon, selectedDestNode.lat] : null)}
-              originName={selectedOriginNode?.name || 'Start'}
+              originName={usingLiveGps && userGpsCoords ? 'My Live GPS' : selectedOriginNode?.name || 'Start'}
               destName={customDestLabel || selectedDestNode?.name || 'Destination'}
               hospitals={hospitals}
               incidents={incidents}
@@ -866,7 +882,7 @@ export default function HomeInputView({
                     { id: 'urban', label: 'Urban Travel' },
                     { id: 'public_transport', label: 'Public Transport' },
                     { id: 'commercial_fleet', label: 'Commercial Fleet' },
-                    ...((currentUser?.role && currentUser.role !== 'citizen') ? [{ id: 'emergency_response', label: 'Emergency Response' }] : []),
+                    ...((['dispatcher','commander','field_crew','admin'].includes(currentUser?.role)) ? [{ id: 'emergency_response', label: 'Emergency Response' }] : []),
                   ].map((tm) => (
                     <button
                       key={tm.id}

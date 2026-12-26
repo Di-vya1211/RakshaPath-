@@ -1,3 +1,5 @@
+import { alertArea, matchJourney } from '../api/journeyAlerts.js';
+import TravelContext from './TravelContext';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   ArrowLeft,
@@ -25,10 +27,10 @@ import {
 } from 'lucide-react';
 import MapView from './MapView';
 import { api } from '../api/client';
-import { watchDevicePosition } from '../api/geolocation';
-import { checkVoiceAvailability, SAMPLE_CLOSURE_ALERTS, speakVoiceAlert, repeatLastVoiceAlert, stopVoiceAlert } from '../api/voiceAlerts';
+import { getDevicePosition, watchDevicePosition } from '../api/geolocation';
+import { checkVoiceAvailability, speakVoiceAlert, stopVoiceAlert } from '../api/voiceAlerts';
 import { VEHICLE_PROFILES } from '../api/embeddedEngine';
-import { deriveRouteStatus, filterFacilitiesNearRoute, getDisplayEta, getRouteState, selectAlerts } from '../api/reportUtils';
+import { deriveRouteStatus, filterFacilitiesNearRoute, getDisplayEta, getRouteState } from '../api/reportUtils';
 import { t } from '../api/i18n';
 
 export default function RouteOutputView({
@@ -54,17 +56,21 @@ export default function RouteOutputView({
   onOpenReport,
   activeTrip = { active: false, shareId: null },
   onStartTrip = () => {},
+  planned,
+  findingRoute,
+  travelMode,
   onUpdateTripShare = () => {},
   onEndTrip = () => {},
 }) {
   const [showDetails, setShowDetails] = useState(false);
   const [showAlternativeFocus, setShowAlternativeFocus] = useState(false);
-  const [isNavigating, setIsNavigating] = useState(false);
+  const [isNavigating, setIsNavigating] = useState(Boolean(activeTrip.active));
   const [navStepIdx, setNavStepIdx] = useState(0);
   const [navPos, setNavPos] = useState(null);
   const [gpsMeta, setGpsMeta] = useState({ accuracy_m: null, updated_at: null, error: null });
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [routeAlerts, setRouteAlerts] = useState(null);
+  const [feed, setFeed] = useState(null);
+  const [attempt, retry] = useState(0);
   const [shelters, setShelters] = useState([]);
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState('');
@@ -75,20 +81,48 @@ export default function RouteOutputView({
 
   const isCrew = currentUser?.role === 'field_crew';
 
+  const destinationArea = alertArea(destCoords);
+  const regionIds = [...new Set([destinationArea?.id,alertArea(originCoords)?.id].filter(Boolean))].join(',');
+  const key = JSON.stringify([originCoords,destCoords,vehicleType,disasterType,attempt]);
   useEffect(() => {
     let active = true;
-    Promise.all([
-      api.getPredictiveRouteAlerts(currentCityId, vehicleType === 'walking' || vehicleType === 'car' || vehicleType === 'bus' ? 'ambulance' : vehicleType, 1.5),
-      api.getShelters(currentCityId),
-    ]).then(([alertsRes, shList]) => {
-      if (!active) return;
-      setRouteAlerts(alertsRes);
-      setShelters(Array.isArray(shList) ? shList : []);
-    });
-    return () => {
-      active = false;
+    api.getShelters(currentCityId).then(list=>{if(active)setShelters(Array.isArray(list)?list:[]);});
+    return () => {active=false;};
+  },[currentCityId]);
+  useEffect(() => {
+    if (!planned) return;
+    let active = true;
+    spokenAlertKeysRef.current.clear();
+    const load = async () => {
+      const groups=[];
+      // The legacy backend shares a regional graph. Avoid parallel region switches.
+      for (const id of regionIds.split(',').filter(Boolean)) {
+        if(!active)return;
+        const [forecast,reports]=await Promise.all([
+          api.getPredictiveRouteAlerts(id,vehicleType,1.5),
+          api.getIncidents(id,disasterType,{liveOnly:true}),
+        ]);
+        const area=[destinationArea,alertArea(originCoords)].find(city=>city?.id===id);
+        groups.push({area,forecast,reports});
+      }
+      if(active)setFeed({key,groups});
     };
-  }, [currentCityId, vehicleType]);
+    const refresh = () => load().catch(()=>{if(active)setFeed({key,groups:[]});});
+    refresh();
+    const timer = setInterval(()=>{if (!document.hidden) refresh();},120000);
+    return ()=>{active=false;clearInterval(timer);stopVoiceAlert();};
+  },[key,regionIds,planned]);
+  const matched=useMemo(()=>{
+    const selectedPath=showAlternativeFocus && routeData?.shortest_naive
+      ? {...routeData,safe_corridor:routeData.shortest_naive} : routeData;
+    return matchJourney(feed?.key===key?feed.groups:[],selectedPath,originCoords,destCoords);
+  },[feed,key,routeData,originCoords,destCoords,showAlternativeFocus]);
+  const activeAlerts=matched.alerts;
+  const cityIncidents=matched.incidents.slice(0,3);
+  const firstAlert=activeAlerts[0];
+  const voiceText=firstAlert && (lang==='hi'
+    ? firstAlert.affected_corridor+' के पास संभावित खतरा है। जानकारी की पुष्टि करें।'
+    : 'Possible hazard near '+firstAlert.affected_corridor+'. Check the latest conditions.');
 
   // Real HTTPS watchPosition tracking on Start Journey (no timer-driven simulated marker)
   useEffect(() => {
@@ -112,14 +146,6 @@ export default function RouteOutputView({
           updated_at: new Date().toISOString(),
           error: null,
         });
-        if (activeTrip?.shareId) {
-          api.updateFamilyShare(activeTrip.shareId, {
-            lat: pos.coords.latitude,
-            lon: pos.coords.longitude,
-            accuracy_m: pos.coords.accuracy || null,
-            active: true,
-          }).catch(() => {});
-        }
       },
       (err) => {
         setGpsMeta((prev) => ({
@@ -139,17 +165,14 @@ export default function RouteOutputView({
 
   // Deduplicated voice alert on new route-relevant alerts (alert_id + version)
   useEffect(() => {
-    if (!isNavigating || voiceMuted) return;
-    const list = routeAlerts?.alerts || [];
-    if (!list.length) return;
-    const first = list[0];
-    const key = `${first.alert_id || first.affected_corridor}:${first.version || 1}`;
-    if (spokenAlertKeysRef.current.has(key)) return;
-    spokenAlertKeysRef.current.add(key);
-    const text = lang === 'hi' ? SAMPLE_CLOSURE_ALERTS.hi : `${first.affected_corridor}: ${first.summary || SAMPLE_CLOSURE_ALERTS.en}`;
-    const res = speakVoiceAlert(text, lang, voiceMuted);
+    if (!isNavigating || voiceMuted || showAlternativeFocus) return;
+    if (!voiceText) return;
+    const alertKey = voiceText + ':' + firstAlert.version;
+    if (spokenAlertKeysRef.current.has(alertKey)) return;
+    spokenAlertKeysRef.current.add(alertKey);
+    const res = speakVoiceAlert(voiceText, lang, voiceMuted);
     if (!res.spoken && res.reason) setVoiceNotice(res.reason);
-  }, [isNavigating, voiceMuted, routeAlerts, lang]);
+  }, [isNavigating, voiceMuted, firstAlert, voiceText, lang, showAlternativeFocus]);
 
   const safe = routeData?.safe_corridor;
   const alt = routeData?.shortest_naive;
@@ -160,10 +183,6 @@ export default function RouteOutputView({
   const altEtaMin = useMemo(
     () => (alt ? getDisplayEta({ ...routeData, safe_corridor: alt }, vehicleType) : null),
     [alt, routeData, vehicleType]
-  );
-  const unifiedAlerts = useMemo(
-    () => selectAlerts({ routeAlerts, incidents, district: currentCityId }),
-    [routeAlerts, incidents, currentCityId]
   );
   const profile = VEHICLE_PROFILES[vehicleType] || VEHICLE_PROFILES.car;
 
@@ -184,19 +203,54 @@ export default function RouteOutputView({
     setIsRefreshing(true);
     try {
       await onRecalculate?.();
-      const alertsRes = await api.getPredictiveRouteAlerts(
-        currentCityId,
-        vehicleType === 'walking' || vehicleType === 'car' ? 'ambulance' : vehicleType,
-        1.5
-      );
-      setRouteAlerts(alertsRes);
+      retry(n=>n+1);
     } finally {
       setIsRefreshing(false);
     }
   };
 
-  const activeAlerts = routeAlerts?.alerts || [];
-  const cityIncidents = (incidents || []).slice(0, 3);
+  const [link, setLink] = useState('');
+  const currentFix = async () => {
+    try {
+      const { pos } = await getDevicePosition();
+      if (Date.now() - pos.timestamp <= 30000) return pos.coords;
+    } catch { /* the user can retry */ }
+    setShareStatusMsg('A recent GPS fix is required. Retry with location enabled.');
+    return null;
+  };
+  if (planned && findingRoute && !routeData) return (
+    <div role="status" className="mx-auto my-12 p-6 rounded-2xl bg-white border border-orange-100 text-center">
+      <RefreshCw className="mx-auto animate-spin text-orange-500 mb-2"/>
+      <h2 className="font-bold">Finding your route…</h2>
+      <p className="my-3 text-sm">{originName} → {destName}</p>
+      <button className="underline" onClick={onBackToHome}>Edit journey</button>
+    </div>
+  );
+  if (!planned || !routeData?.safe_corridor) {
+    const pins=planned && originCoords && destCoords;
+    const blocked=routeData?.both_routes_closed;
+    const messages={
+      rate_limited:'The road service is busy. Please retry shortly.',
+      timeout:'The road service took too long. Retry with the same locations.',
+      empty_routes:'No matching road was found. Try a nearby road entrance.',
+      network_error:'Could not reach the road service. Check your connection and retry.'
+    };
+    return <div className="flex-1 flex flex-col min-h-0 overflow-auto pb-16 lg:pb-0">
+      {pins && <div className="relative h-[44vh] min-h-[230px] flex-1">
+        <MapView regionCenter={originCoords} originCoords={originCoords} destCoords={destCoords}
+          originName={originName} destName={destName} vehicleProfile={profile}/>
+      </div>}
+      <div className="mx-auto my-4 p-5 rounded-2xl bg-white border border-orange-100 text-center max-w-lg" role="status">
+        <h2 className="font-bold">{!pins ? 'Plan your journey' : blocked ? 'Both routes reported closed' : 'Road directions unavailable'}</h2>
+        {pins && <p className="text-sm mt-2">{originName} → {destName}</p>}
+        <p className="my-3 text-sm">{!pins ? 'Select a starting location and destination.' : blocked ? 'Do not proceed. Check current local guidance.' :
+          messages[routeData?.reason] || 'Only the start and destination are shown. No road route is confirmed.'}</p>
+        {pins && !blocked && routeData?.straight_line_km != null && <p className="mb-3 text-xs">{routeData.straight_line_km} km straight-line distance · Not for navigation</p>}
+        <button className="raksha-btn-primary px-5 py-3 rounded-xl" onClick={onBackToHome}>{pins?'Edit journey':'Plan route'}</button>
+        {pins && <button disabled={isRefreshing} className="ml-3 underline" onClick={handleRecalc}>Retry route</button>}
+      </div>
+    </div>;
+  }
   const assignedIncident = incidents?.[0] || null;
 
   return (
@@ -208,7 +262,7 @@ export default function RouteOutputView({
           routeData={routeData}
           hospitals={nearbyHospitals}
           fleet={fleet}
-          incidents={incidents}
+          incidents={matched.incidents}
           originCoords={originCoords}
           destCoords={destCoords}
           originName={originName}
@@ -345,7 +399,7 @@ export default function RouteOutputView({
 
             <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#FFF9F5] border border-[#F0E5DD] text-[#737373]">
               {routeData?.is_road_verified
-                ? 'Verified Road Network'
+                ? 'Road geometry available'
                 : routeData?.source === 'osrm'
                 ? 'OSRM road route'
                 : 'Straight-line estimate'}
@@ -356,8 +410,9 @@ export default function RouteOutputView({
             {routeState.title}
           </h1>
           <p className="text-xs text-[#737373] mt-0.5 break-words">
-            {profile.name} ({profile.max_water_clearance_cm}cm clearance) • {routeStatus.reason}
+            {profile.name} • {routeStatus.code === 'safe' ? 'Road conditions are not independently verified.' : routeStatus.reason}
           </p>
+          <TravelContext mode={travelMode} region={currentCityId} />
         </div>
 
         {/* Always 3 Key Stats Cards: Distance, ETA (or Unavailable), Status (A1 & A2) */}
@@ -396,7 +451,7 @@ export default function RouteOutputView({
                   ? 'Blocked'
                   : routeStatus.isEstimated
                   ? 'Estimated'
-                  : 'Verified'}
+                  : 'Advisory'}
               </div>
             </div>
           </div>
@@ -409,7 +464,7 @@ export default function RouteOutputView({
 
         {/* Primary & Secondary Action Buttons */}
         <div className="space-y-2.5">
-          {routeStatus.allowNavigation && !routeStatus.isBlocked && !routeData?.both_routes_closed ? (
+          {isNavigating || (routeStatus.allowNavigation && !routeStatus.isBlocked && !routeData?.both_routes_closed) ? (
             <div className="flex gap-2">
               <button
                 type="button"
@@ -423,7 +478,7 @@ export default function RouteOutputView({
                     onStartTrip(activeTrip?.shareId || null);
                   }
                 }}
-                disabled={!safe}
+                disabled={!safe && !isNavigating}
                 className="flex-1 py-3.5 rounded-2xl raksha-btn-primary font-bold text-sm flex items-center justify-center gap-2 disabled:opacity-50"
               >
                 {isNavigating ? <Square className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
@@ -523,7 +578,7 @@ export default function RouteOutputView({
             </div>
             <div className="text-xs text-[#737373] mt-1 break-words leading-relaxed">
               {alt.total_distance_km} km {routeState.distanceKind} • {altEtaMin != null ? `~${altEtaMin} min` : t(lang, 'eta_unavailable')}
-              {alt.status_reason ? ` • ${alt.status_reason}` : ''}
+              {alt.is_fully_passable === false ? ' • Restricted' : ' • Conditions unverified'}
             </div>
           </div>
         ) : (
@@ -595,35 +650,30 @@ export default function RouteOutputView({
               Road Closure &amp; Hazard Alerts
             </span>
             <span className="text-[10px] font-semibold text-[#737373]">
-              {routeStatus.isEstimated
-                ? 'Estimated / Unverified'
-                : routeAlerts?.data_sufficiency === 'sufficient'
-                ? 'Live checked'
-                : 'Advisory'}
+              {showAlternativeFocus ? 'Near alternative' : 'Near route'} · Unverified
             </span>
           </div>
-
+          <p className="text-xs text-[#737373]">Destination · {destName}{destinationArea ? ' · '+destinationArea.name : ''}</p>
           {routeStatus.isBlocked ? (
             <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900">
               {routeStatus.reason}
             </div>
           ) : activeAlerts.length === 0 && cityIncidents.length === 0 ? (
             <p className="text-xs text-[#737373]">
-              {routeStatus.isEstimated
-                ? 'Live road-closure feed could not be verified for this estimated path.'
-                : 'No verified road closures reported along this route right now.'}
+              {feed?.key!==key ? 'Checking route alerts…' :
+                'No matching road alerts available. Coverage is incomplete and road conditions are unconfirmed.'}
             </p>
           ) : (
             <div className="space-y-1.5">
               {activeAlerts.slice(0, 2).map((a) => (
                 <div key={a.alert_id} className="p-2 rounded-xl bg-orange-50 border border-orange-200 text-xs text-orange-900">
-                  <div className="font-bold">{a.affected_corridor}</div>
+                  <div className="font-bold">{a.areaLabel} · {a.affected_corridor}</div>
                   <div className="text-[11px]">{a.summary}</div>
                 </div>
               ))}
               {cityIncidents.map((inc) => (
                 <div key={inc.id} className="p-2 rounded-xl bg-white border border-[#F0E5DD] text-xs">
-                  <div className="font-semibold text-[#202124]">{inc.title}</div>
+                  <div className="font-semibold text-[#202124]">{inc.areaLabel} · {inc.title || inc.affected_road || inc.description || 'Reported incident'}</div>
                   <div className="text-[11px] text-[#737373]">
                     Severity {inc.severity} • {inc.verification_status || 'Unverified'}
                   </div>
@@ -719,57 +769,61 @@ export default function RouteOutputView({
               onChange={(e) => setShareDurationMin(Number(e.target.value))}
               className="bg-white border border-[#F0E5DD] rounded-lg px-2 py-0.5 text-[11px] font-semibold"
             >
+              <option value={15}>15 min</option>
               <option value={30}>30 min</option>
               <option value={60}>1 hour</option>
               <option value={120}>2 hours</option>
+              <option value={0} disabled={!isNavigating}>Until journey ends (max 4h)</option>
             </select>
           </div>
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
               onClick={async () => {
-                const pos = navPos || userGpsCoords || originCoords;
-                if (!pos) {
-                  setShareStatusMsg('Acquire GPS or select origin first.');
-                  return;
-                }
+                const fix = await currentFix();
+                if (!fix) return;
+                const pos = [fix.longitude, fix.latitude];
                 const text = `RakshaPath Location (${new Date().toLocaleTimeString()}): ${pos[1].toFixed(5)}, ${pos[0].toFixed(5)}`;
                 if (navigator.share) {
                   try {
                     await navigator.share({ title: 'RakshaPath Location', text });
                     setShareStatusMsg('Shared one-time coordinates.');
                     return;
-                  } catch {
-                    // fallback to clipboard
+                  } catch (error) {
+                    if (error.name === 'AbortError') return;
                   }
                 }
-                await navigator.clipboard?.writeText(text).catch(() => {});
+                try { await navigator.clipboard.writeText(text); }
+                catch { setShareStatusMsg('Clipboard unavailable. Please retry.'); return; }
                 setShareStatusMsg('Copied one-time coordinates to clipboard.');
               }}
               className="px-3 py-1.5 rounded-xl bg-white border border-[#F0E5DD] font-bold text-[11px]"
             >
               Share Once
             </button>
+            {link && activeTrip?.shareId && <input aria-label="Private sharing link" readOnly onFocus={e=>e.target.select()} value={link} className="w-full text-xs" />}
             {!activeTrip?.shareId ? (
               <button
                 type="button"
                 onClick={async () => {
-                  const pos = navPos || userGpsCoords;
-                  if (!pos) {
-                    setShareStatusMsg('Enable device GPS first — manually entered origin cannot be shared as live GPS.');
-                    return;
-                  }
+                  const fix = await currentFix();
+                  if (!fix) return;
+                  const pos = [fix.longitude, fix.latitude];
                   try {
                     const res = await api.createFamilyShare({
                       lat: pos[1],
                       lon: pos[0],
-                      accuracy_m: gpsMeta.accuracy_m,
-                      duration_minutes: shareDurationMin,
+                      accuracy_m: fix.accuracy,
+                      duration_minutes: shareDurationMin || 240,
                     });
-                    onUpdateTripShare(res.share_id);
+                    if (!res.share_id) throw new Error('Share unavailable');
+                    onUpdateTripShare(res.share_id, Date.parse(res.share?.expires_at || res.expires_at) || Date.now() + (shareDurationMin || 240) * 60000);
                     const url = `${window.location.origin}/#/share/${res.share_id}`;
-                    await navigator.clipboard?.writeText(url).catch(() => {});
-                    setShareStatusMsg(`Live link copied (expires in ${shareDurationMin}m). Anyone with this link can view your live location.`);
+                    setLink(url);
+                    try {
+                      await navigator.clipboard.writeText(url);
+                      setShareStatusMsg('Private link copied. Anyone with this link can see updates until sharing ends.');
+                    } catch { setShareStatusMsg('Select and copy the private link above.'); }
                   } catch {
                     setShareStatusMsg('Could not create live share link while offline.');
                   }
@@ -782,7 +836,7 @@ export default function RouteOutputView({
               <button
                 type="button"
                 onClick={async () => {
-                  const res = await onEndTrip();
+                  const res = await onEndTrip(true);
                   if (res && res.ok === false) {
                     setShareStatusMsg(res.error || 'Failed to stop sharing on server. Please retry.');
                   } else {
@@ -814,13 +868,11 @@ export default function RouteOutputView({
               </button>
               <button
                 type="button"
+                disabled={!voiceText || voiceMuted}
                 onClick={() => {
-                  const res = repeatLastVoiceAlert(voiceMuted);
-                  if (!res.spoken) {
-                    const msg = lang === 'hi' ? SAMPLE_CLOSURE_ALERTS.hi : SAMPLE_CLOSURE_ALERTS.en;
-                    const fb = speakVoiceAlert(msg, lang, false, { force: true });
-                    if (!fb.spoken && fb.reason) setVoiceNotice(fb.reason);
-                  }
+                  if (!voiceText || voiceMuted) return;
+                  const res = speakVoiceAlert(voiceText, lang, false, {force:true});
+                  if (!res.spoken && res.reason) setVoiceNotice(res.reason);
                 }}
                 className="px-2.5 py-1 rounded-lg bg-[#FCE9DD] text-[#9A3412] font-bold text-[11px]"
               >

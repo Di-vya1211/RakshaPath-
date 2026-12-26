@@ -1,3 +1,4 @@
+import Hospitals from './Hospitals';
 import React, { useState, useEffect } from 'react';
 import {
   PhoneCall,
@@ -120,13 +121,13 @@ export default function CitizenPortalView({
           <div>
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white border border-[#F0E5DD] text-[11px] font-bold uppercase tracking-wider text-[#E87532]">
               <span className="w-2 h-2 rounded-full bg-[#F28C45] animate-pulse" />
-              Safety Alerts, Shelters &amp; Emergency Help
+              {focusSection === 'alerts' ? 'Safety alerts' : 'Emergency facilities'}
             </span>
             <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-[#202124] mt-2">
-              {selectedDistrict} Alerts, Hospitals &amp; Shelters
+              {selectedDistrict} {focusSection === 'alerts' ? 'hazard advisories' : 'hospitals and shelters'}
             </h1>
             <p className="text-xs sm:text-sm text-[#737373] mt-1 max-w-2xl">
-              Active hazard advisories, emergency shelters, and reference hospital contacts in {selectedDistrict}, {selectedState}.
+              {focusSection === 'alerts' ? 'Check the source and time of each warning.' : 'Confirm availability directly before travelling.'}
             </p>
           </div>
           <div className="flex items-center gap-2.5 flex-wrap">
@@ -167,7 +168,7 @@ export default function CitizenPortalView({
 
       <div className="max-w-7xl mx-auto px-4 sm:px-8 pb-8">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <div className={`${focusSection === 'nearby' ? 'hidden lg:block lg:col-span-5' : 'lg:col-span-12'} space-y-4`}>
+          <div className={`${focusSection === 'nearby' ? 'hidden' : 'lg:col-span-12'} space-y-4`}>
             <div className="raksha-card p-4 space-y-2.5">
               <div className="font-bold text-sm text-[#202124] flex items-center justify-between">
                 <span className="flex items-center gap-1.5">
@@ -241,7 +242,7 @@ export default function CitizenPortalView({
             />
           </div>
 
-          <div className={`${focusSection === 'alerts' ? 'hidden lg:block lg:col-span-5' : 'lg:col-span-7'} space-y-5`}>
+          <div className={`${focusSection === 'alerts' ? 'hidden' : 'lg:col-span-12'} space-y-5`}>
             <div className="raksha-card p-5 space-y-3">
               <div className="flex items-center justify-between border-b border-[#F0E5DD] pb-2.5 gap-2">
                 <div className="flex items-center gap-2">
@@ -303,6 +304,7 @@ export default function CitizenPortalView({
               )}
             </div>
 
+            <Hospitals city={currentCityId}/>
             {/* Hospitals with prominent DEMO / SEED DATA label & unverified availability notice */}
             <div className="raksha-card p-5 space-y-4">
               <div className="flex items-center justify-between border-b border-[#F0E5DD] pb-3 gap-2">

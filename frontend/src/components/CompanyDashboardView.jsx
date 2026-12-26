@@ -8,12 +8,15 @@ export default function CompanyDashboardView({ currentUser }) {
   const [catInput, setCatInput] = useState('delivery_van');
   const [statusMsg, setStatusMsg] = useState('');
 
+  const [loadError, setLoadError] = useState('');
   const load = async () => {
+    setLoadError('');
+    setData(null);
     try {
-      const res = await fetch(`${api.baseUrl}/api/v1/company/dashboard`, { headers: api.getAuthHeaders() });
-      if (res.ok) setData(await res.json());
-    } catch {
-      // ignore
+      setData(await api.request('/api/v1/company/dashboard'));
+    } catch (err) {
+      setLoadError(err.status === 404 ? 'This service is not deployed on the connected backend.' :
+        [401,403].includes(err.status) ? 'An authorized account is required.' : 'Unable to load operational data.');
     }
   };
 
@@ -26,12 +29,12 @@ export default function CompanyDashboardView({ currentUser }) {
     if (!regInput.trim()) return;
     setStatusMsg('');
     try {
-      const res = await fetch(`${api.baseUrl}/api/v1/company/vehicles`, {
+      const res = await api.request(`/api/v1/company/vehicles`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...api.getAuthHeaders() },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ registration: regInput.trim(), category: catInput }),
       });
-      if (!res.ok) throw new Error('Unable to add vehicle');
+      if (res.success === false) throw new Error('Unable to add vehicle');
       setRegInput('');
       setStatusMsg('Vehicle registered.');
       load();
@@ -42,6 +45,10 @@ export default function CompanyDashboardView({ currentUser }) {
 
   const s = data?.summary || {};
 
+  if (!data) return <div className="p-5 text-sm" role="status">
+    {loadError || 'Loading operational data…'}
+    {loadError && <button onClick={load} className="ml-3 font-bold text-orange-700">Retry</button>}
+  </div>;
   return (
     <div className="flex-1 overflow-y-auto bg-[#FFF9F5] p-4 sm:p-6 space-y-5">
       <div className="max-w-6xl mx-auto space-y-5">

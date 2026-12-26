@@ -13,7 +13,8 @@ import TacticalDrawer from './components/TacticalDrawer';
 import CivilianSafetyCard from './components/CivilianSafetyCard';
 import CivilianSOSModal from './components/CivilianSOSModal';
 import GuideModal from './components/GuideModal';
-import AuthModal from './components/AuthModal';
+import BusinessView from './components/BusinessView';
+import { accounts, officialLogin } from './api/accounts';
 import HackathonPitchModal from './components/HackathonPitchModal';
 import NationalAlertTicker from './components/NationalAlertTicker';
 import MissionReportModal from './components/MissionReportModal';
@@ -28,7 +29,7 @@ import CompanyDashboardView from './components/CompanyDashboardView';
 import { ShieldAlert, ArrowLeft } from 'lucide-react';
 import { api } from './api/client';
 import { realtimeClient } from './api/realtimeClient';
-import { getDevicePosition } from './api/geolocation';
+import { getDevicePosition, watchDevicePosition } from './api/geolocation';
 import { CITY_PRESETS, NETWORK_NODES, VEHICLE_PROFILES } from './api/embeddedEngine';
 import { deriveUnitVehicleProfile, detectCityPreset, formatDisplayName, selectAlerts } from './api/reportUtils';
 
@@ -49,6 +50,7 @@ const ALL_VIEWS = [
   'simulation',
   'transport',
   'company',
+  'business',
 ];
 
 const OPS_MODULES = [
@@ -128,6 +130,24 @@ export default function App() {
   const [currentRole, setCurrentRole] = useState(() =>
     formatDisplayName(api.getSession()?.user?.display_name || 'Citizen', api.getSession()?.user?.role || 'citizen')
   );
+  const authVersion = useRef(0);
+  const returnToBusiness = useRef(false);
+  useEffect(() => {
+    let active = true;
+    const refresh = async () => {
+      const version = ++authVersion.current;
+      try {
+        const result = await api.restore();
+        if (!active || version !== authVersion.current) return;
+        setCurrentUser(result?.user || null);
+        setCurrentRole(result?.user?.display_name || 'Citizen');
+      } catch { /* Network failure leaves guest navigation available. */ }
+    };
+    refresh();
+    window.addEventListener('focus', refresh);
+    const timer = setInterval(refresh, 300000);
+    return () => { active = false; window.removeEventListener('focus', refresh); clearInterval(timer); };
+  }, []);
   const userRole = currentUser?.role || 'citizen';
 
   const allowedOpsTabs = useMemo(() => {
@@ -189,6 +209,7 @@ export default function App() {
   const [debrisLevel, setDebrisLevel] = useState(1.5);
 
   // Computed Route & Telemetry
+  const [findingRoute, setFindingRoute] = useState(false);
   const [routeData, setRouteData] = useState(null);
   const [hospitals, setHospitals] = useState([]);
   const [fleet, setFleet] = useState([]);
@@ -196,7 +217,7 @@ export default function App() {
   const [mapCenter, setMapCenter] = useState([80.9462, 26.8467]);
 
   // Modals & Telemetry
-  const [isAuthOpen, setIsAuthOpen] = useState(false);
+
   const [isSOSOpen, setIsSOSOpen] = useState(false);
   const [isGuideOpen, setIsGuideOpen] = useState(false);
   const [isPitchOpen, setIsPitchOpen] = useState(false);
@@ -239,6 +260,10 @@ export default function App() {
     setMapCenter(preset.coords);
   }, []);
 
+  useEffect(()=>{
+    if(initialHash==='reports')handleSelectCity(new URLSearchParams(window.location.search).get('city'));
+  },[handleSelectCity]);
+
   const handleSelectState = (state) => {
     setSelectedState(state);
     const firstDistrict = Object.values(NETWORK_NODES).find((n) => n.state === state)?.district || '';
@@ -273,7 +298,7 @@ export default function App() {
         setSelectedState(preset.state);
         setSelectedDistrict(preset.district);
         const currentDest = destNodeId ? NETWORK_NODES[destNodeId] : null;
-        if (currentDest && (currentDest.district !== preset.district || (selectedOriginId && destNodeId === selectedOriginId))) {
+        if (currentDest && selectedOriginId && destNodeId === selectedOriginId) {
           setDestNodeId(null);
         }
       } else {
@@ -287,7 +312,7 @@ export default function App() {
   const handleSelectOriginNode = useCallback(
     (nodeId) => {
       setOriginNodeId(nodeId);
-      setCustomRouteEndpoints((prev) => (prev ? { ...prev, originCoords: null, usingLiveGps: false } : null));
+      setCustomRouteEndpoints(null);
       const n = NETWORK_NODES[nodeId];
       if (n) {
         setMapCenter([n.lon, n.lat]);
@@ -334,6 +359,7 @@ export default function App() {
         text: `GPS Locked (${mode === 'network_fallback' ? 'Wi-Fi/Network' : 'High Accuracy'}): ${latitude.toFixed(5)}, ${longitude.toFixed(5)}${accuracy ? ` (±${Math.round(accuracy)}m)` : ''}`,
       });
       setTimeout(() => setGpsBanner(null), 6000);
+      return true;
     } catch (err) {
       setGpsBanner({
         ok: false,
@@ -381,12 +407,16 @@ export default function App() {
     return api.evaluateHazard(waterDepth, damageLevel, debrisLevel, effectiveVehicleType);
   }, [waterDepth, damageLevel, debrisLevel, effectiveVehicleType]);
 
+  const routeRequest = useRef(0);
   const recalculateRoute = useCallback(
     async (overrideOpts = null) => {
+      if (!overrideOpts && !customRouteEndpoints) return;
+      const requestId = ++routeRequest.current;
       try {
         const opts = overrideOpts || customRouteEndpoints || {};
         if (!originNodeId && !opts.originCoords) return;
         if (!destNodeId && !opts.destCoords) return;
+        setFindingRoute(true);
         const haz = opts.effectiveHazard || (disasterType === 'auto' ? 'flood' : disasterType);
         const res = await api.computeRoute(
           originNodeId,
@@ -400,9 +430,11 @@ export default function App() {
           haz,
           { ...opts, severity: prioritySeverity }
         );
-        setRouteData(res);
+        if (requestId === routeRequest.current) setRouteData(res);
       } catch (err) {
-        console.error('Route calculation error:', err);
+        if (requestId === routeRequest.current) setRouteData({source:'endpoints_only', reason:'unavailable'});
+      } finally {
+        if (requestId === routeRequest.current) setFindingRoute(false);
       }
     },
     [
@@ -491,7 +523,7 @@ export default function App() {
         );
       } else if (event_type === 'dispatch.assigned' && payload?.recommendation) {
         setLiveCrewDispatch(payload.recommendation);
-        if (payload.recommendation.primary_route?.coordinates?.length > 1) {
+        if (userRole === 'field_crew' && payload.recommendation.primary_route?.coordinates?.length > 1) {
           setRouteData((prev) => ({
             ...(prev || {}),
             source: 'websocket_dispatch_update',
@@ -523,11 +555,24 @@ export default function App() {
     recalculateRoute();
   };
 
-  const handleLogout = () => {
-    api.logout();
+  const handleLogout = async () => {
+    if (activeTrip.shareId) {
+      const stopped = await handleEndTrip();
+      if (!stopped.ok) window.alert('Location updates paused. The existing link may still show the last location until expiry.');
+    }
+    setActiveTrip({ active: false, shareId: null, startedAt: null });
+    returnToBusiness.current = false;
+    ++authVersion.current;
+    try { await api.logout(); } catch {
+      window.alert('Could not confirm logout. Check your connection and try again.');
+      return;
+    }
+    ++authVersion.current;
     setCurrentUser(null);
     setCurrentRole('Citizen');
     setVehicleType('car');
+    setOriginNodeId(null);
+    setUserGpsCoords(null);
     setDestNodeId(null);
     setCustomRouteEndpoints(null);
     setRouteData(null);
@@ -549,14 +594,37 @@ export default function App() {
   const originName =
     customRouteEndpoints?.usingLiveGps && customRouteEndpoints?.originCoords
       ? 'My Live GPS'
-      : NETWORK_NODES[originNodeId]?.name || 'Origin';
+      : customRouteEndpoints?.originLabel || NETWORK_NODES[originNodeId]?.name || 'Origin';
   const destName = customRouteEndpoints?.destLabel || NETWORK_NODES[destNodeId]?.name || 'Destination';
 
   // Enforce RBAC for operational views in UI (backend continues strict server-side enforcement)
   const opsRule = OPS_MODULES.find((m) => m.id === activeView);
   const isOpsRestricted = opsRule && !opsRule.roles.includes(userRole);
 
-  const handleEndTrip = useCallback(async () => {
+  // Sharing follows explicit consent, independently of the current screen.
+  useEffect(() => {
+    const { shareId, expires, revokeError } = activeTrip;
+    if (!shareId || revokeError || !expires) return;
+    const timeout = setTimeout(() => setActiveTrip(prev =>
+      prev.shareId === shareId ? { ...prev, shareId: null, expires: null } : prev
+    ), Math.max(0, expires - Date.now()));
+    let busy = false;
+    const stop = watchDevicePosition(async ({ coords, timestamp }) => {
+      if (busy || Date.now() >= expires || Date.now() - timestamp > 30000) return;
+      busy = true;
+      try {
+        await api.updateFamilyShare(shareId, {
+          lat: coords.latitude, lon: coords.longitude, accuracy_m: coords.accuracy, active: true
+        });
+        setShareWarning('');
+      } catch {
+        setShareWarning('Sharing update failed. Check your connection.');
+      } finally { busy = false; }
+    }, () => setShareWarning('Sharing paused. Check GPS permission.'));
+    return () => { clearTimeout(timeout); stop(); };
+  }, [activeTrip.shareId, activeTrip.expires, activeTrip.revokeError]);
+  const [shareWarning, setShareWarning] = useState('');
+  const handleEndTrip = useCallback(async (shareOnly = false) => {
     if (activeTrip?.shareId) {
       try {
         const res = await api.revokeFamilyShare(activeTrip.shareId);
@@ -569,7 +637,11 @@ export default function App() {
         return { ok: false, error: 'Network error stopping share link.' };
       }
     }
-    setActiveTrip({ active: false, startedAt: null, shareId: null, revokeError: null });
+    setShareWarning('');
+    setActiveTrip(prev => ({
+      active: shareOnly && prev.active, startedAt: shareOnly ? prev.startedAt : null,
+      shareId: null, expires: null, revokeError: null
+    }));
     return { ok: true };
   }, [activeTrip?.shareId]);
 
@@ -601,22 +673,36 @@ export default function App() {
     );
   }
 
+  if (activeView === 'business' && !officialLogin) {
+    return <BusinessView key={currentUser?.user_id || 'guest'}
+      onLogin={() => {returnToBusiness.current = true; handleSelectView('login');}}
+      onHome={() => {returnToBusiness.current = false; handleSelectView('home');}} onLogout={handleLogout}/>;
+  }
+
   // 2. Explicit Staff / User Login Page (Guest map & 112 SOS work without login)
   if (activeView === 'login') {
     return (
       <>
         <AuthPage
-          onAuthComplete={(session) => {
+          onAuthComplete={(session,business) => {
+            if (activeTrip.shareId && currentUser?.user_id !== session.user?.user_id) {
+              handleEndTrip().then(result => {
+                if (!result.ok) window.alert('Location sharing paused. The previous link may still show the last location until expiry.');
+              });
+            }
+            ++authVersion.current;
             setCurrentUser(session.user || null);
             setCurrentRole(session.user?.display_name || 'Citizen');
             const r = session.user?.role || 'citizen';
             setVehicleType(['field_crew', 'dispatcher', 'commander', 'admin'].includes(r) ? 'ambulance' : 'car');
-            handleSelectView('home');
+            const next = business || returnToBusiness.current ? 'business' : accounts.find(account => account.id === r)?.view || 'home';
+            returnToBusiness.current = false;
+            handleSelectView(next);
           }}
           onReplaySplash={() => setShowSplash(true)}
           onOpenSOS={() => setIsSOSOpen(true)}
         />
-        <CivilianSOSModal
+        <CivilianSOSModal currentUser={currentUser} key={currentUser?.user_id || "guest"}
           isOpen={isSOSOpen}
           onClose={() => setIsSOSOpen(false)}
           regionId={currentCityId}
@@ -640,7 +726,7 @@ export default function App() {
         currentUser={currentUser}
         currentRole={currentRole}
         allowedOpsTabs={allowedOpsTabs}
-        onOpenAuth={() => setIsAuthOpen(true)}
+        onOpenAuth={() => handleSelectView('login')}
         onOpenSOS={() => setIsSOSOpen(true)}
         onLogout={handleLogout}
         onGeolocate={handleGeolocate}
@@ -649,6 +735,10 @@ export default function App() {
         incidentsCount={selectAlerts({ incidents, district: selectedDistrict, operatingMode }).totalCount}
       />
 
+      {activeTrip.shareId && <div role="status" className="text-xs text-center p-2 bg-orange-50">
+        {activeTrip.revokeError || shareWarning || 'Family sharing enabled while this app is active.'}
+        <button className="font-bold underline ml-3" onClick={() => handleEndTrip(true)}>Stop sharing</button>
+      </div>}
       {gpsBanner && activeView !== 'home' && (
         <div
           className={`px-4 py-1.5 text-xs font-semibold flex items-center justify-between border-b ${
@@ -688,7 +778,7 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setIsAuthOpen(true)}
+                onClick={() => handleSelectView('login')}
                 className="px-4 py-2 rounded-xl raksha-btn-primary text-xs font-bold"
               >
                 Switch Role
@@ -736,9 +826,13 @@ export default function App() {
           activeTrip={activeTrip}
           onResumeTrip={() => handleSelectView('route')}
           onOpenSOS={() => setIsSOSOpen(true)}
+          initialTravelMode={customRouteEndpoints?.travelMode}
+          previousPlan={customRouteEndpoints}
           onFindSafeRoute={async (opts) => {
+            ++routeRequest.current;
+            setFindingRoute(true);
             setCustomRouteEndpoints(opts || null);
-            await recalculateRoute(opts || {});
+            setRouteData(null);
             handleSelectView('route');
           }}
         />
@@ -747,6 +841,9 @@ export default function App() {
       {/* 4. Separate Route Output Page */}
       {!isOpsRestricted && activeView === 'route' && (
         <RouteOutputView
+          travelMode={customRouteEndpoints?.travelMode || 'auto'}
+          findingRoute={findingRoute}
+          planned={Boolean(customRouteEndpoints)}
           lang={lang}
           currentUser={currentUser}
           assignedUnit={assignedUnit}
@@ -769,10 +866,10 @@ export default function App() {
           onOpenReport={() => setIsReportOpen(true)}
           activeTrip={activeTrip}
           onStartTrip={(shareId = null) =>
-            setActiveTrip({ active: true, startedAt: new Date().toISOString(), shareId })
+            setActiveTrip(prev => ({ ...prev, active: true, startedAt: new Date().toISOString(), shareId }))
           }
-          onUpdateTripShare={(shareId) =>
-            setActiveTrip((prev) => ({ ...prev, shareId }))
+          onUpdateTripShare={(shareId, expires) =>
+            setActiveTrip((prev) => ({ ...prev, shareId, expires, revokeError: null }))
           }
           onEndTrip={handleEndTrip}
         />
@@ -780,7 +877,7 @@ export default function App() {
 
       {/* 5. My Reports Page */}
       {!isOpsRestricted && activeView === 'reports' && (
-        <MyReportsView
+        <MyReportsView onSelectCity={handleSelectCity}
           lang={lang}
           currentCityId={currentCityId}
           selectedState={selectedState}
@@ -819,12 +916,12 @@ export default function App() {
 
       {/* 7. Profile Page */}
       {!isOpsRestricted && activeView === 'profile' && (
-        <ProfileView
+        <ProfileView key={currentUser?.user_id || "guest"}
           currentUser={currentUser}
           currentRole={currentRole}
           currentCityId={currentCityId}
           onSelectCity={handleSelectCity}
-          onOpenAuth={() => setIsAuthOpen(true)}
+          onOpenAuth={() => handleSelectView('login')}
           onOpenGuide={() => setIsGuideOpen(true)}
           onOpenHackathonPitch={() => setIsPitchOpen(true)}
           onOpenSOS={() => setIsSOSOpen(true)}
@@ -923,7 +1020,7 @@ export default function App() {
               onChangeDebrisLevel={setDebrisLevel}
               vehicleEval={vehicleEval}
               onOpenSOS={() => setIsSOSOpen(true)}
-              onOpenAuth={() => setIsAuthOpen(true)}
+              onOpenAuth={() => handleSelectView('login')}
               currentRole={currentRole}
             />
 
@@ -1003,16 +1100,7 @@ export default function App() {
       )}
 
       {/* Global Modals */}
-      <AuthModal
-        isOpen={isAuthOpen}
-        onClose={() => setIsAuthOpen(false)}
-        currentRole={currentRole}
-        onSelectRole={setCurrentRole}
-        onAuthSuccess={(sess) => setCurrentUser(sess?.user || null)}
-        onSelectView={handleSelectView}
-      />
-
-      <CivilianSOSModal
+      <CivilianSOSModal currentUser={currentUser} key={currentUser?.user_id || "guest"}
         isOpen={isSOSOpen}
         onClose={() => setIsSOSOpen(false)}
         regionId={currentCityId}

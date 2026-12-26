@@ -10,19 +10,10 @@ import {
   PhoneCall,
   AlertCircle,
   CheckCircle2,
-  Truck,
   Sparkles,
 } from 'lucide-react';
 import { api } from '../api/client';
-import { formatDisplayName } from '../api/reportUtils';
-
-const ROLE_OPTIONS = [
-  { id: 'citizen', label: 'Citizen', defaultName: 'Citizen Traveller', desc: 'Find safe routes, shelters, alerts & SOS help' },
-  { id: 'field_crew', label: 'Field Crew', defaultName: 'Rescue Crew AMB-01', desc: 'Vehicle GPS beacon, navigation & hazard uploads' },
-  { id: 'dispatcher', label: 'Dispatcher', defaultName: 'EMS Dispatcher', desc: 'Incident queue, claims & dynamic fleet dispatch' },
-  { id: 'commander', label: 'Commander', defaultName: 'NDRF Tactical Lead', desc: 'Multi-basin monitoring, live mode & command overrides' },
-  { id: 'admin', label: 'Admin', defaultName: 'System Administrator', desc: 'System diagnostics, IoT sensors & audit controls' },
-];
+import { accounts as ROLE_OPTIONS, officialLogin, isBusinessRole } from '../api/accounts';
 
 export default function AuthPage({
   onAuthComplete,
@@ -31,11 +22,13 @@ export default function AuthPage({
 }) {
   const [authTab, setAuthTab] = useState('login'); // 'login' | 'signup' | 'forgot'
   const [role, setRole] = useState('citizen');
+  const canLogin = officialLogin || role === 'citizen' || isBusinessRole(role);
   const [emailOrId, setEmailOrId] = useState('');
+  const [staffId,setStaffId]=useState('');
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [unitId, setUnitId] = useState('AMB-01');
+
   const [showPass, setShowPass] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
@@ -43,68 +36,50 @@ export default function AuthPage({
 
   const selectedRoleCfg = ROLE_OPTIONS.find((r) => r.id === role) || ROLE_OPTIONS[0];
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
+  const selectRole = (id) => {
+    setRole(id);setStaffId("");
     setErrorMsg('');
     setInfoMsg('');
+    setEmailOrId('');
+    setPassword('');
+    setShowPass(false);
+    setConfirmPassword('');
 
-    const trimmedId = emailOrId.trim();
-    if (!trimmedId || trimmedId.length < 3) {
-      setErrorMsg('Please enter a valid Email address or User ID (minimum 3 characters).');
-      return;
-    }
+  };
 
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (loading) return;
+    setErrorMsg('');
+    setInfoMsg('');
+    const userId = emailOrId.trim();
     if (authTab === 'forgot') {
-      setInfoMsg(
-        role === 'citizen'
-          ? `To reset access for "${trimmedId}", create a new credential under Sign Up or contact helpline 1078 for verified operator recovery.`
-          : `Operator credential resets for ${selectedRoleCfg.label} (${trimmedId}) are authorized via your Command Administrator.`
-      );
+      setInfoMsg('Contact your RakshaPath administrator to recover your account.');
       return;
     }
-
-    if (!password || password.length < 6) {
-      setErrorMsg('Password must be at least 6 characters long.');
-      return;
+    if (!userId || !password) return setErrorMsg('Enter your ID and password.');
+    const register = authTab === 'signup';
+    if (register && (!fullName.trim() || password !== confirmPassword || password.length < 12)) {
+      return setErrorMsg('Enter your display name and matching passwords of at least 12 characters.');
     }
-
-    if (authTab === 'signup') {
-      if (!fullName.trim()) {
-        setErrorMsg('Please enter your Full Name to register.');
-        return;
-      }
-      if (password !== confirmPassword) {
-        setErrorMsg('Passwords do not match. Please re-enter carefully.');
-        return;
-      }
+    if(!officialLogin&&!register&&userId.toLowerCase()==='demo.raksha'&&password==='Practice@2026'){
+      window.location.hash='#/demo/'+role;return;
     }
-
+    if (role === 'citizen' && !/^[a-z0-9][a-z0-9_.+@-]{2,119}$/i.test(userId)) {
+      return setErrorMsg('Use a 3–120 character ID starting with a letter or number, without spaces.');
+    }
     setLoading(true);
     try {
-      const rawName =
-        (authTab === 'signup' ? fullName.trim() : '') ||
-        (trimmedId.includes('@') ? trimmedId.split('@')[0] : trimmedId);
-      const displayName = formatDisplayName(rawName, role);
-
-      // Authenticate using existing FastAPI /auth/token JWT pipeline; password is never stored client-side
-      const session = await api.login({
-        userId: trimmedId,
-        role,
-        displayName,
-        unitId: role === 'field_crew' ? unitId.trim() || 'AMB-01' : null,
-      });
-
-      if (!session || (!session.access_token && !session.user)) {
-        setErrorMsg('Authentication service returned an invalid response. Please try again.');
-        return;
-      }
-
-      // Clear sensitive password field from component state immediately
+      const result = await api.login({ userId, staffId, password, role, register, displayName: fullName.trim() });
       setPassword('');
       setConfirmPassword('');
-      onAuthComplete?.(session);
+      onAuthComplete?.(result, isBusinessRole(role));
     } catch (err) {
-      setErrorMsg(err.message || 'Unable to sign in right now. Check connection and try again.');
+      setErrorMsg(err.status === 401 || err.status === 403 ? 'ID, password or assigned role does not match.'
+        : err.status === 429 ? 'Too many attempts. Try again later.'
+        : err.status === 422 ? 'Check your ID, name (up to 80 characters) and password (12–128 characters).'
+        : err.status === 409 ? 'Choose another user ID.'
+        : 'Login unavailable. Please try again later.');
     } finally {
       setLoading(false);
     }
@@ -164,11 +139,13 @@ export default function AuthPage({
             </p>
           </div>
 
+          {!officialLogin && <a href="#/business" className="block text-center text-sm font-bold text-orange-800 underline mb-4">Create or join a company workspace</a>}
+          {!officialLogin && <a href="#/demo/citizen" className="block text-center text-sm font-bold text-orange-800 underline mb-4">Try a citizen report in demo mode</a>}
           {/* Auth Mode Tabs */}
           <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] mb-5">
             <button
               type="button"
-              onClick={() => { setAuthTab('login'); setErrorMsg(''); setInfoMsg(''); }}
+              disabled={loading} onClick={() => { selectRole(role); setAuthTab('login'); setErrorMsg(''); setInfoMsg(''); }}
               className={`py-2 rounded-xl text-sm font-bold transition ${
                 authTab === 'login'
                   ? 'bg-white text-[#202124] shadow-sm border border-[#F0E5DD]'
@@ -179,7 +156,7 @@ export default function AuthPage({
             </button>
             <button
               type="button"
-              onClick={() => { setAuthTab('signup'); setErrorMsg(''); setInfoMsg(''); }}
+              disabled={loading} onClick={() => { selectRole('citizen'); setAuthTab('signup'); setErrorMsg(''); setInfoMsg(''); }}
               className={`py-2 rounded-xl text-sm font-bold transition ${
                 authTab === 'signup'
                   ? 'bg-white text-[#202124] shadow-sm border border-[#F0E5DD]'
@@ -194,14 +171,14 @@ export default function AuthPage({
           {authTab !== 'forgot' && (
             <div className="mb-5">
               <label className="block text-xs font-bold text-[#737373] uppercase tracking-wider mb-2">
-                Select Account Role
+                {authTab === 'signup' ? 'Citizen registration' : 'Choose your role'}
               </label>
               <div className="flex flex-wrap gap-1.5">
-                {ROLE_OPTIONS.map((r) => (
+                {ROLE_OPTIONS.slice(0, authTab === 'signup' ? 1 : 5).map((r) => (
                   <button
                     key={r.id}
                     type="button"
-                    onClick={() => setRole(r.id)}
+                    disabled={loading} aria-pressed={role === r.id} onClick={() => selectRole(r.id)}
                     className={`px-3 py-1.5 rounded-full text-xs font-semibold transition border ${
                       role === r.id
                         ? 'bg-[#FCE9DD] text-[#E87532] border-[#F6B17A]'
@@ -212,6 +189,13 @@ export default function AuthPage({
                   </button>
                 ))}
               </div>
+              {authTab === 'login' && <select aria-label="Government and company roles"
+                disabled={loading} className="mt-2 w-full border border-[#F0E5DD] bg-white text-xs rounded-xl p-2"
+                value={ROLE_OPTIONS.slice(5).some(r => r.id === role) ? role : ''}
+                onChange={e => selectRole(e.target.value || 'citizen')}>
+                <option value="">Government &amp; company roles</option>
+                {ROLE_OPTIONS.slice(5).map(r => <option key={r.id} value={r.id}>{r.label}</option>)}
+              </select>}
               <p className="text-xs text-[#737373] mt-2">{selectedRoleCfg.desc}</p>
             </div>
           )}
@@ -230,17 +214,32 @@ export default function AuthPage({
             </div>
           )}
 
+          <>
+          {!officialLogin&&authTab==='login'&&<section className="bg-orange-50 p-3 mb-3 rounded-xl text-xs space-y-2">
+            <b>Practice only · Shared test account</b>
+            <p>demo.raksha / Practice@2026</p>
+            <button type="button" className="underline font-bold text-orange-900" onClick={()=>{setEmailOrId('demo.raksha');setPassword('Practice@2026');setStaffId('');}}>Fill demo credentials</button>
+          </section>}
+          {isBusinessRole(role)&&role!=='company_admin'&&<label className="block text-xs font-semibold mb-3">Staff ID · Required for private team login
+            <input className="block w-full p-3 border rounded-xl my-2" placeholder="Employee ID checked by owner" value={staffId} onChange={e=>setStaffId(e.target.value)}/>
+            Register as Citizen, join the workspace and wait for roster approval. Internal roles confer no public authority.
+          </label>}
+          {officialLogin && role !== 'citizen' && <p className="text-xs mb-3">Use the ID and password issued by your organization for this role.</p>}
+          {role === 'citizen' && authTab === 'signup' && <p className="mb-3 text-xs text-[#737373]">
+            Use a unique password. Your email or ID is a login name only. Email verification and password recovery are unavailable.
+          </p>}
           <form onSubmit={handleSubmit} className="space-y-4">
             {authTab === 'signup' && (
               <div>
                 <label className="block text-xs font-semibold text-[#202124] mb-1.5">
-                  Full Name
+                  Display Name
                 </label>
                 <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] focus-within:border-[#F28C45] focus-within:bg-white transition">
                   <User className="w-4 h-4 text-[#737373] shrink-0" />
                   <input
                     type="text"
                     placeholder="e.g., Aarav Sharma"
+                    maxLength={80}
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
                     className="w-full bg-transparent text-sm text-[#202124] placeholder-[#737373]/70 outline-none"
@@ -251,14 +250,14 @@ export default function AuthPage({
 
             <div>
               <label className="block text-xs font-semibold text-[#202124] mb-1.5">
-                Email or User ID
+                {role === 'citizen' || isBusinessRole(role) ? 'Email or User ID' : selectedRoleCfg.label + ' · Official ID'}
               </label>
               <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] focus-within:border-[#F28C45] focus-within:bg-white transition">
                 <Mail className="w-4 h-4 text-[#737373] shrink-0" />
                 <input
                   type="text"
-                  autoComplete="username"
-                  placeholder={role === 'citizen' ? 'you@example.com or phone/ID' : 'e.g., NDRF-7701'}
+                  autoComplete={canLogin ? 'username' : 'off'}
+                  placeholder={!canLogin ? selectedRoleCfg.sample : role === 'citizen' || isBusinessRole(role) ? 'Your user ID' : 'Organization-issued ID'}
                   value={emailOrId}
                   onChange={(e) => setEmailOrId(e.target.value)}
                   className="w-full bg-transparent text-sm text-[#202124] placeholder-[#737373]/70 outline-none"
@@ -266,44 +265,27 @@ export default function AuthPage({
               </div>
             </div>
 
-            {role === 'field_crew' && authTab !== 'forgot' && (
-              <div>
-                <label className="block text-xs font-semibold text-[#202124] mb-1.5">
-                  Assigned Vehicle Unit ID
-                </label>
-                <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] focus-within:border-[#F28C45] focus-within:bg-white transition">
-                  <Truck className="w-4 h-4 text-[#737373] shrink-0" />
-                  <input
-                    type="text"
-                    placeholder="AMB-01"
-                    value={unitId}
-                    onChange={(e) => setUnitId(e.target.value)}
-                    className="w-full bg-transparent text-sm text-[#202124] outline-none font-mono"
-                  />
-                </div>
-              </div>
-            )}
-
             {authTab !== 'forgot' && (
               <div>
                 <div className="flex items-center justify-between mb-1.5">
                   <label className="text-xs font-semibold text-[#202124]">
                     Password
                   </label>
-                  <button
+                  {officialLogin && <button
                     type="button"
                     onClick={() => { setAuthTab('forgot'); setErrorMsg(''); setInfoMsg(''); }}
                     className="text-xs font-semibold text-[#E87532] hover:underline"
                   >
                     Forgot Password?
-                  </button>
+                  </button>}
                 </div>
                 <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] focus-within:border-[#F28C45] focus-within:bg-white transition">
                   <Lock className="w-4 h-4 text-[#737373] shrink-0" />
                   <input
                     type={showPass ? 'text' : 'password'}
-                    autoComplete={authTab === 'login' ? 'current-password' : 'new-password'}
-                    placeholder="Enter at least 6 characters"
+                    autoComplete={!canLogin ? 'off' : authTab === 'login' ? 'current-password' : 'new-password'}
+                    placeholder={authTab === 'signup' ? 'At least 12 characters' : 'Enter password'}
+                    maxLength={128}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     className="w-full bg-transparent text-sm text-[#202124] placeholder-[#737373]/70 outline-none"
@@ -331,6 +313,7 @@ export default function AuthPage({
                     type={showPass ? 'text' : 'password'}
                     autoComplete="new-password"
                     placeholder="Re-enter password"
+                    maxLength={128}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     className="w-full bg-transparent text-sm text-[#202124] placeholder-[#737373]/70 outline-none"
@@ -348,7 +331,7 @@ export default function AuthPage({
                 {loading
                   ? 'Signing In...'
                   : authTab === 'login'
-                  ? 'Log In to RakshaPath'
+                  ? (canLogin ? 'Log in as ' : 'Open demo as ') + selectedRoleCfg.label
                   : authTab === 'signup'
                   ? 'Create Safe Route Account'
                   : 'Request Recovery Instructions'}
@@ -359,13 +342,13 @@ export default function AuthPage({
             {authTab === 'forgot' && (
               <button
                 type="button"
-                onClick={() => { setAuthTab('login'); setErrorMsg(''); setInfoMsg(''); }}
+                disabled={loading} onClick={() => { selectRole(role); setAuthTab('login'); setErrorMsg(''); setInfoMsg(''); }}
                 className="w-full py-2.5 rounded-2xl text-xs font-bold text-[#737373] hover:text-[#202124] transition"
               >
                 ← Back to Log In
               </button>
             )}
-          </form>
+          </form></>
         </div>
       </div>
 

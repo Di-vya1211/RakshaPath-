@@ -1,4 +1,4 @@
-import { VEHICLE_PROFILES } from './embeddedEngine';
+import { VEHICLE_PROFILES } from './embeddedEngine.js';
 
 /**
  * Derive exact vehicle profile from a fleet unit object (fixes AMB-01 showing Car 22cm).
@@ -221,7 +221,7 @@ export function getRouteState(routeData, vehicleId = 'car') {
   else if (status.isOutOfCoverage || status.isInvalid || status.code === 'straight_line_estimate') {
     title = 'Reference Road Route (not safety-checked)';
   } else if (routeData?.is_road_verified && !status.isEstimated) {
-    title = 'Recommended Safe Route';
+    title = 'Recommended Route';
   } else if (status.isEstimated) {
     title = 'Suggested Route (hazards unverified)';
   }

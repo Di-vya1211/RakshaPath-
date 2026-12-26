@@ -93,7 +93,7 @@ export default function Header({
                       className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border whitespace-nowrap ${connStatus.tone}`}
                     >
                       <span className={`w-2 h-2 rounded-full ${connStatus.dot}`} />
-                      <span>{connStatus.label === 'Demo data' ? 'Advisory Data' : connStatus.label}</span>
+                      <span>{connStatus.label === 'Demo data' ? 'Demo data' : connStatus.label}</span>
                     </span>
                   ) : (
                     <>

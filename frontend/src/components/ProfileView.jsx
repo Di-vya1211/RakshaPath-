@@ -1,3 +1,4 @@
+import { officialLogin } from '../api/accounts';
 import React, { useState } from 'react';
 import {
   User,
@@ -18,7 +19,7 @@ import {
 import { CITY_PRESETS } from '../api/embeddedEngine';
 import { formatDisplayName } from '../api/reportUtils';
 
-const CONTACTS_STORAGE_KEY = 'rakshapath_emergency_contacts';
+
 const SAFETY_PREFS_KEY = 'rakshapath_safety_prefs';
 
 export default function ProfileView({
@@ -37,6 +38,7 @@ export default function ProfileView({
   const userRole = currentUser?.role || 'citizen';
   const isStaff = userRole !== 'citizen';
 
+  const CONTACTS_STORAGE_KEY = 'rakshapath_emergency_contacts' + (currentUser ? ':' + currentUser.user_id : '');
   const [contacts, setContacts] = useState(() => {
     try {
       return JSON.parse(localStorage.getItem(CONTACTS_STORAGE_KEY) || '[]');
@@ -133,6 +135,7 @@ export default function ProfileView({
       </div>
 
       <div className="max-w-3xl mx-auto px-4 sm:px-6 py-6 space-y-5">
+        {!officialLogin && <button onClick={()=>onSelectView('business')} className="w-full p-4 rounded-xl bg-orange-100 font-bold text-orange-900">Company workspace →</button>}
         {/* A. Personal Information & Preferred Region */}
         <div className="raksha-card p-5 space-y-4">
           <h2 className="font-display text-sm font-extrabold text-[#202124] flex items-center gap-2">

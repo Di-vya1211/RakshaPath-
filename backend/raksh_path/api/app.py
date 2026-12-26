@@ -229,6 +229,25 @@ def _compute_live_preflight() -> Dict[str, Any]:
     }
 
 
+@app.post("/auth/register", status_code=201)
+def register_citizen(payload: Dict[str, Any], request: Request):
+    enforce_rate_limit(request, scope="auth", limit=30)
+    if set(payload) - {"user_id", "password", "display_name"}:
+        raise HTTPException(status_code=422, detail="Only citizen registration is supported.")
+    if not all(isinstance(payload.get(k), str) for k in ("user_id", "password", "display_name")):
+        raise HTTPException(status_code=422, detail="Missing registration fields.")
+    uid = payload["user_id"].strip()
+    name = payload["display_name"].strip()
+    password = payload["password"]
+    if not (3 <= len(uid) <= 120 and 1 <= len(name) <= 80 and 12 <= len(password) <= 256):
+        raise HTTPException(status_code=422, detail="Invalid registration fields.")
+    record = dict(user_id=uid, display_name=name, roles=["citizen"], unit_id=None,
+                  status="active", is_demo=False, password_hash=hash_password(password))
+    if USER_STORE.setdefault(uid, record) is not record:
+        raise HTTPException(status_code=409, detail="User ID unavailable.")
+    return {"success": True}
+
+
 @app.post("/auth/login")
 def login_with_credentials(payload: Dict[str, Any], request: Request):
     enforce_rate_limit(request, scope="auth", limit=30)
@@ -242,7 +261,7 @@ def login_with_credentials(payload: Dict[str, Any], request: Request):
             user_id=user_id,
             password=password,
             requested_role=requested_role,
-            live_mode=mode_manager.requires_live_only(),
+            live_mode=mode_manager.environment == "production" or mode_manager.requires_live_only(),
         )
     except HTTPException as exc:
         append_chained_audit(
@@ -303,6 +322,10 @@ def refresh_auth_token(payload: Dict[str, Any]):
     if not rec or rec.get("status") != "active":
         raise HTTPException(status_code=401, detail="Account disabled or missing")
     role = decoded.get("role", rec["roles"][0])
+    if role not in rec["roles"] or (rec.get("is_demo") and (
+        mode_manager.environment == "production" or mode_manager.requires_live_only()
+    )):
+        raise HTTPException(status_code=403, detail="Reauthentication required.")
     token, claims = create_access_token(
         user_id=rec["user_id"],
         role=role,
@@ -406,7 +429,7 @@ def create_user_admin(
 def issue_auth_token(req: AuthLoginRequest, request: Request):
     enforce_rate_limit(request, scope="auth", limit=30)
     canonical_role = normalize_role(req.role)
-    if (mode_manager.environment == "production" or mode_manager.requires_live_only()) and canonical_role != "citizen":
+    if mode_manager.environment == "production" or mode_manager.requires_live_only():
         raise HTTPException(
             status_code=403,
             detail="Uncredentialed /auth/token role selection is disabled in production/LIVE mode. Use /auth/login.",
@@ -1058,8 +1081,12 @@ def compute_backend_route(payload: Dict[str, Any]):
 
     bak_passable = bool(bak and bak["overall_reliability_pct"] >= 50 and bak.get("min_segment_passability", 1.0) >= 0.45)
 
+    from raksh_path.core.travel_modes import detect_travel_context
+    context = detect_travel_context(selected_mode=str(payload.get("travel_mode") or "auto"),
+                                    region_id=region_id)
     return {
         "success": True,
+        "travel_context": context,
         "both_routes_closed": False,
         "source": "fastapi_backend_router",
         "graph_source": graph_source,

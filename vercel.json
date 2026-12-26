@@ -5,8 +5,25 @@
   "framework": "vite",
   "rewrites": [
     {
-      "source": "/(.*)",
-      "destination": "/index.html"
+      "source": "/api/v1/travel-modes",
+      "destination": "/api/context?kind=travel-modes"
+    },
+    {
+      "source": "/api/v1/sources/health",
+      "destination": "/api/context?kind=health"
+    },
+    {
+      "source": "/api/v1/mountain/trails",
+      "destination": "/api/context?kind=mountain"
+    },
+    {
+      "source": "/api/v1/coastal/evacuation",
+      "destination": "/api/context?kind=coastal"
     }
-  ]
+  ],
+  "functions": {
+    "api/context.py": {
+      "includeFiles": "backend/raksh_path/core/{travel_modes,domain_modules}.py"
+    }
+  }
 }

@@ -7,15 +7,16 @@ export default function GovTransportDashboardView({ currentCityId, currentUser }
   const [loading, setLoading] = useState(true);
   const [actionMsg, setActionMsg] = useState('');
 
+  const [loadError, setLoadError] = useState('');
   const load = async () => {
+    setLoadError('');
+    setData(null);
     setLoading(true);
     try {
-      const res = await fetch(`${api.baseUrl}/api/v1/transport/dashboard?region_id=${encodeURIComponent(currentCityId || '')}`, {
-        headers: api.getAuthHeaders(),
-      });
-      if (res.ok) setData(await res.json());
-    } catch {
-      // ignore
+      setData(await api.request(`/api/v1/transport/dashboard?region_id=${encodeURIComponent(currentCityId || '')}`));
+    } catch (err) {
+      setLoadError(err.status === 404 ? 'This service is not deployed on the connected backend.' :
+        [401,403].includes(err.status) ? 'An authorized account is required.' : 'Unable to load operational data.');
     } finally {
       setLoading(false);
     }
@@ -28,13 +29,12 @@ export default function GovTransportDashboardView({ currentCityId, currentUser }
   const handleConfirm = async (disruptionId, action) => {
     setActionMsg('');
     try {
-      const res = await fetch(`${api.baseUrl}/api/v1/transport/disruptions/${disruptionId}/confirm`, {
+      const res = await api.request(`/api/v1/transport/disruptions/${disruptionId}/confirm`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...api.getAuthHeaders() },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.detail || 'Action failed');
+      const json = res;
       setActionMsg(`Updated ${disruptionId}: ${json.disruption?.status}`);
       load();
     } catch (e) {
@@ -44,6 +44,10 @@ export default function GovTransportDashboardView({ currentCityId, currentUser }
 
   const s = data?.summary || {};
 
+  if (!data) return <div className="p-5 text-sm" role="status">
+    {loadError || 'Loading operational data…'}
+    {loadError && <button onClick={load} className="ml-3 font-bold text-orange-700">Retry</button>}
+  </div>;
   return (
     <div className="flex-1 overflow-y-auto bg-[#FFF9F5] p-4 sm:p-6 space-y-5">
       <div className="max-w-6xl mx-auto space-y-5">

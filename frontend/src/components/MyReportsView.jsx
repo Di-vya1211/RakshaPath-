@@ -1,3 +1,8 @@
+import { CITY_PRESETS } from '../api/embeddedEngine';
+import {officialLogin} from '../api/accounts';
+import {forward,practiceRows,displayRow} from '../api/reportBridge';
+import {nextRole} from '../api/workflow.mjs';
+import PinPicker from './PinPicker';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Camera,
@@ -23,6 +28,7 @@ import { t } from '../api/i18n';
  * Issue 32 (honest offline queue per-item statuses, auto-sync on online, manual Sync now).
  */
 export default function MyReportsView({
+  onSelectCity,
   lang = 'en',
   currentCityId = 'lucknow',
   selectedState = 'Uttar Pradesh',
@@ -51,18 +57,70 @@ export default function MyReportsView({
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const recorderRef = useRef(null);
 
+  const [destination,setDestination]=useState(officialLogin?'official':'checking');
+  const [tracked,setTracked]=useState([]);
+  const [teamName,setTeamName]=useState('');
+  const generation=useRef(0);
+  const refreshQueue=async()=>{
+    if(officialLogin)return;
+    const version=++generation.current;
+    let team;
+    try{team=await api.workspace({op:'get'});}
+    catch(e){if(e.status!==401){if(version===generation.current){setDestination('error');setTracked([]);}return;}}
+    if(version!==generation.current)return;
+    if(team?.state==='active'){
+      setTeamName(team.name);
+      setDestination(['citizen','driver','company_admin'].includes(team.role)?'team':'staff');
+      setTracked(team.reports.filter(c=>c.mine&&c.id.startsWith('FREP-')));
+    }else if(team?.state==='relogin'){
+      setDestination('staff');setTracked([]);
+    }else{
+      setDestination('practice');
+      try{setTracked(practiceRows());}catch{setDestination('error');}
+    }
+  };
+  useEffect(()=>{
+    if(officialLogin)return;
+    const update=()=>{if(!document.hidden)refreshQueue();};
+    const timer=setInterval(update,20000);
+    window.addEventListener('focus',update);window.addEventListener('storage',update);
+    return ()=>{clearInterval(timer);window.removeEventListener('focus',update);window.removeEventListener('storage',update);};
+  },[]);
+  const routeReport=async(r,photo,voice)=>{
+    const team=destination==='team';
+    try{
+      const result=await forward(r,team,photo,voice);
+      ++generation.current;setTracked(result);setLookup(r.id||result[0]?.id||'');
+      setFeedback({ok:true,text:(r.id||result[0].id)+' · Sent to Field Crew · '+(team?teamName:'Practice on this browser')});
+    }catch(err){
+      throw Error(err.status?'Team submission not confirmed. Refresh and check before retrying.':err.message);
+    }
+  };
+  const [lookup,setLookup]=useState(()=>new URLSearchParams(location.search).get('report')||'');
+  const [notice,setNotice]=useState('');
+  const requestNumber=useRef(0);
+  const combined=[...tracked.map(displayRow),...reports.filter(r=>!tracked.some(c=>c.id===r.id))]
+    .filter(r=>!lookup.trim()||String(r.id).toLowerCase().includes(lookup.trim().toLowerCase()));
   const loadReports = async () => {
+    refreshQueue();
+    const number=++requestNumber.current;
+    setNotice('Loading community reports…');
+    setReports([]);
     try {
-      const list = await api.getFieldReports(currentCityId);
-      setReports(Array.isArray(list) ? list : []);
+      const list = await api.getFieldReports(currentCityId,null,true);
+      if(number!==requestNumber.current)return;
+      setReports(Array.isArray(list)?list:[]);
+      setNotice('');
     } catch {
-      setReports([]);
+      if(number!==requestNumber.current)return;
+      setNotice('Community service unavailable. Use Refresh to retry.');
     }
     setOfflineQueue(api.getOfflineFieldReports());
   };
 
   useEffect(() => {
     loadReports();
+    return ()=>{++requestNumber.current;};
   }, [currentCityId]);
 
   useEffect(() => {
@@ -88,24 +146,24 @@ export default function MyReportsView({
     };
   }, []);
 
+  const locationRequest = useRef(0);
   const handleLockGps = async () => {
+    const id = ++locationRequest.current;
+    setCoords(null);
+    setLocationSource('unset');
     setGpsMsg('Acquiring GPS fix...');
     try {
       const { pos, mode } = await getDevicePosition();
+      if (id !== locationRequest.current) return;
       setCoords({ lat: pos.coords.latitude, lon: pos.coords.longitude });
       setLocationSource('gps');
       setGpsMsg(
         `GPS locked (${mode === 'network_fallback' ? 'Wi-Fi/Network' : 'High Accuracy'}): ${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}`
       );
     } catch (err) {
-      setGpsMsg(err.message || 'GPS unavailable. Tap "Use Approximate Area" or retry outdoors.');
+      if (id !== locationRequest.current) return;
+      setGpsMsg(err.message || 'GPS unavailable. Tap "Drop pin on map" or retry outdoors.');
     }
-  };
-
-  const handleUseApproximate = () => {
-    setCoords({ lat: mapCenter[1], lon: mapCenter[0] });
-    setLocationSource('approximate');
-    setGpsMsg(`Approximate area center (${mapCenter[1].toFixed(4)}, ${mapCenter[0].toFixed(4)})`);
   };
 
   const toggleVoice = async () => {
@@ -157,7 +215,7 @@ export default function MyReportsView({
       setFeedback({
         ok: false,
         text: !hasValidLocation
-          ? 'Location required: tap "Use Current GPS" or "Use Approximate Area".'
+          ? 'Location required: tap "Use Current GPS" or "Drop pin on map".'
           : !isDepthValid
           ? 'Enter a valid water depth (0–300 cm) or leave Unknown.'
           : 'Select a Road Condition before submitting.',
@@ -191,6 +249,10 @@ export default function MyReportsView({
         reported_at: new Date().toISOString(),
       };
 
+      if(!officialLogin){
+        if(!['team','practice'].includes(destination))throw Error('Check your workspace access first.');
+        await routeReport(payloadObj,photoFile,voiceBlob);
+      }else{
       const res = await api.submitFieldReport(payloadObj, photoFile, voiceBlob);
       setOfflineQueue(api.getOfflineFieldReports());
 
@@ -210,6 +272,7 @@ export default function MyReportsView({
           text: `Report submitted (${createdRep.id}). Status: pending verification.`,
         });
       }
+      }
       // Reset form on success to prevent duplicate submissions
       setNotes('');
       setLandmarkText('');
@@ -217,7 +280,7 @@ export default function MyReportsView({
       setVoiceBlob(null);
       setWaterDepthCm('');
       setRoadCondition('');
-      await onRefreshIncidents();
+      if(officialLogin)await onRefreshIncidents();
     } catch (err) {
       setFeedback({ ok: false, text: err.message || 'Could not submit report.' });
     } finally {
@@ -249,9 +312,10 @@ export default function MyReportsView({
       <div className="raksha-peach-banner px-4 sm:px-6 py-6 border-b border-[#F0E5DD]">
         <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-3">
           <div>
+            <a href="#/business" className="underline font-bold text-orange-900">Team workspace →</a>
             <h1 className="font-display text-2xl font-extrabold text-[#202124]">{t(lang, 'reports_title')}</h1>
             <p className="text-sm text-[#737373] mt-0.5">
-              Report flooded roads, blockages or debris in {selectedDistrict}. Verified reports update safe routes.
+              Report flooded roads, blockages or debris in {selectedDistrict}. Follow Field Crew and Dispatcher updates below.
             </p>
           </div>
           {offlineQueue.filter((q) => q.sync_status !== 'rejected').length > 0 && (
@@ -323,20 +387,19 @@ export default function MyReportsView({
                   <Crosshair className="w-3.5 h-3.5" />
                   <span>Use Current GPS</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={handleUseApproximate}
-                  className="text-[11px] font-semibold text-[#737373] hover:text-[#202124] underline"
-                >
-                  Use Approximate Area
-                </button>
+                <PinPicker center={mapCenter} onConfirm={pin => {
+                  ++locationRequest.current;
+                  setCoords(pin);
+                  setLocationSource('approximate');
+                  setGpsMsg(`Manual pin (${pin.lat.toFixed(5)}, ${pin.lon.toFixed(5)})`);
+                }} />
               </div>
             </div>
             <input
               type="text"
               value={landmarkText}
               onChange={(e) => setLandmarkText(e.target.value)}
-              placeholder="Search road or enter nearby landmark (optional)"
+              placeholder="Enter road or nearby landmark (optional)"
               className="w-full px-3.5 py-2 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] text-xs text-[#202124] outline-none focus:border-[#F28C45]"
             />
             <div
@@ -349,7 +412,7 @@ export default function MyReportsView({
               <span className="flex items-center gap-2 min-w-0">
                 <MapPin className="w-4 h-4 text-[#F28C45] shrink-0" />
                 <span className="truncate">
-                  {gpsMsg || 'No location selected yet — tap Use Current GPS or Use Approximate Area.'}
+                  {gpsMsg || 'No location selected yet — tap Use Current GPS or Drop pin on map.'}
                 </span>
               </span>
               {locationSource !== 'unset' && (
@@ -452,9 +515,16 @@ export default function MyReportsView({
             />
           </div>
 
+          {!officialLogin&&<div className="rounded-xl p-3 bg-orange-50 text-xs space-y-2">
+            <b>{destination==='team'?'Field Crew · '+teamName:destination==='practice'?'Field Crew · Practice on this browser':destination==='staff'?'Use your staff workspace':destination==='checking'?'Checking team access…':'Team unavailable. Refresh to retry.'}</b>
+            {destination==='practice'&&<p>Shared with anyone using demo roles here, including the pin and attachments. Use sample details only. No emergency dispatch. Join a team for cross-device reports.</p>}
+            {destination==='team'&&<p>Your pin and notes are shared with the private team. No emergency dispatch.</p>}
+            {(photoFile||voiceBlob)&&<button type="button" className="underline" onClick={()=>{setPhotoFile(null);setVoiceBlob(null)}}>Remove attachments</button>}
+            <a className="block underline font-bold" href={destination==='practice'?'#/demo/field_crew':'#/business'}>{destination==='practice'?'Open Field Crew demo →':'Open team workspace →'}</a>
+          </div>}
           <button
             type="submit"
-            disabled={submitting || !canSubmitReport}
+            disabled={submitting || isRecording || !canSubmitReport || !['practice','team','official'].includes(destination)}
             title={!canSubmitReport ? 'Enter water depth, severity, and location first' : 'Submit Hazard Report'}
             className="w-full py-3.5 rounded-2xl raksha-btn-primary font-bold text-sm flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
@@ -464,7 +534,21 @@ export default function MyReportsView({
         </form>
 
         {/* Submitted Reports & Offline Queue */}
-        <div className="lg:col-span-6 space-y-4">
+        <div className={'lg:col-span-6 space-y-4 '+(lookup?'order-first lg:order-last':'')}>
+          <div className="raksha-card p-4 space-y-2 text-sm">
+            <label className="block font-bold">Report city
+              <select className="block w-full border rounded-xl bg-white p-2 mt-1" value={currentCityId} onChange={e=>{onSelectCity(e.target.value);setCoords(null);setGpsMsg('');setLocationSource('unset');}}>
+                {CITY_PRESETS.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            </label>
+            <div className="flex gap-2">
+              <input aria-label="Find report ID" className="border p-2 rounded-xl flex-1 min-w-0" placeholder="Find report ID" value={lookup} onChange={e=>setLookup(e.target.value)}/>
+              {lookup&&<button className="underline" onClick={()=>setLookup('')}>Show all</button>}
+            </div>
+            <p className="text-xs">Tracked reports across cities and community reports from {selectedDistrict}.</p>
+            {notice&&<p role="status">{notice}</p>}
+            {destination==='error'&&<p>Team lookup failed. Refresh to check access.</p>}
+          </div>
           <div className="flex items-center justify-between">
             <h2 className="font-display text-base font-extrabold text-[#202124]">
               Recent Community &amp; Field Reports
@@ -539,13 +623,13 @@ export default function MyReportsView({
             </div>
           )}
 
-          {reports.length === 0 && incidents.length === 0 && offlineQueue.length === 0 ? (
+          {combined.length === 0 && (lookup || incidents.length === 0) && !notice ? (
             <div className="raksha-card p-6 text-center text-xs text-[#737373]">
-              No road hazard reports recorded for {selectedDistrict} yet.
+              No match in {selectedDistrict}. Check the report city or clear the ID filter.
             </div>
           ) : (
             <div className="space-y-3">
-              {reports.map((r) => {
+              {combined.map((r) => {
                 const statusMap = {
                   pending: 'Submitted',
                   under_verification: 'Under Verification',
@@ -556,7 +640,7 @@ export default function MyReportsView({
                   rejected: 'Rejected',
                   duplicate: 'Duplicate',
                 };
-                const statusLabel = statusMap[r.verification_status] || 'Submitted';
+                const statusLabel = r.workflow || statusMap[r.verification_status] || 'Submitted';
                 return (
                   <div key={r.id || r.client_report_id} className="raksha-card p-4 space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
@@ -575,6 +659,16 @@ export default function MyReportsView({
                         {statusLabel}
                       </span>
                     </div>
+                    {r.workflow?<div className="text-xs font-bold text-orange-900">
+                      <p>{nextRole(r.workflow)==='Closed'?'Review complete':'Next · '+nextRole(r.workflow)}</p>
+                      <p>{r.history.map(h=>h.status||h.action).join(' → ')}</p>
+                      <a className="underline" href={destination==='team'?'#/business':r.workflow==='Field verified'?'#/demo/dispatcher':'#/demo/field_crew'}>{destination==='team'?'Team workspace':r.workflow==='Field verified'?'Open Dispatcher':'Open Field Crew'}</a>
+                    </div>:['practice','team'].includes(destination)&&/^FREP-/i.test(r.id)&&!['resolved','rejected','verified'].includes(r.verification_status)&&
+                      <button disabled={submitting} className="rounded-xl bg-orange-700 text-white px-4 py-3 font-bold text-sm" onClick={async()=>{
+                        if(!window.confirm('Only transfer your own report. Share this text and pin with '+(destination==='team'?teamName:'this browser’s demo users')+'?'))return;
+                        setSubmitting(true);
+                        try{await routeReport({...r,region_id:r.region_id||currentCityId});}catch(e){setFeedback({ok:false,text:e.message});}finally{setSubmitting(false);}
+                      }}>Send to Field Crew · {destination==='team'?teamName:'Practice'}</button>}
                     <p className="text-xs text-[#737373]">{r.description || r.notes || 'Observation uploaded'}</p>
                     <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#737373] pt-1">
                       <span className="font-mono text-[#202124]">{r.id}</span>
@@ -593,7 +687,8 @@ export default function MyReportsView({
                 );
               })}
 
-              {incidents.slice(0, 5).map((inc) => (
+              {!lookup&&incidents.length>0&&<h3 className="font-bold text-sm">Other area alerts · {selectedDistrict}</h3>}
+              {!lookup&&incidents.slice(0, 5).map((inc) => (
                 <div key={inc.id} className="raksha-card p-4 space-y-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-bold text-[#202124]">{inc.title}</span>

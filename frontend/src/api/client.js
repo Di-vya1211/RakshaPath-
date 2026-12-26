@@ -1,3 +1,5 @@
+import { point, connects, endpointsOnly } from './routePoints';
+import { isBusinessRole, officialLogin } from './accounts';
 /**
  * RakshaPath 3.0 Unified API Client
  * Communicates with FastAPI backend (with Bearer auth & WebSocket sync) and
@@ -8,15 +10,14 @@ import {
   CITY_PRESETS,
   INITIAL_RESCUE_FLEET,
   INITIAL_INCIDENTS,
-  computeUnifiedRoute,
   calculateHazardRisk,
 } from './embeddedEngine';
 import { realtimeClient } from './realtimeClient';
 import { haversineKm, computeConsistentEta } from './reportUtils';
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
+const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? 'https://rakshapath-backend-production.up.railway.app' : 'http://localhost:8000');
 const OSRM_BASE = import.meta.env.VITE_OSRM_BASE_URL || 'https://router.project-osrm.org';
-const AUTH_STORAGE_KEY = 'rakshapath_auth_session';
+const AUTH_STORAGE_KEY = 'rakshapath_verified_v2';
 const OFFLINE_REPORTS_KEY = 'rakshapath_offline_field_reports';
 const OSRM_ROUTE_CACHE = new Map();
 
@@ -32,7 +33,17 @@ async function checkBackend() {
   return isBackendAvailable;
 }
 
+async function account(action, fields = {}) {
+  const res = await fetch('/api/account', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...fields, action }), signal: AbortSignal.timeout(action === 'session' ? 18000 : 35000),
+  });
+  if (!res.ok) throw Object.assign(new Error('Account request failed'), { status: res.status });
+  return res.json();
+}
+
 function getStoredSession() {
+  if (!officialLogin) return null;
   try {
     const raw = localStorage.getItem(AUTH_STORAGE_KEY);
     return raw ? JSON.parse(raw) : null;
@@ -82,41 +93,40 @@ const localFieldReports = [];
 const localActivityFeed = [];
 
 export const api = {
+  request: apiFetch,
   getSession: () => getStoredSession(),
 
-  login: async ({ userId, role, displayName, unitId }) => {
-    try {
-      const data = await apiFetch('/auth/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          user_id: userId,
-          role,
-          display_name: displayName || userId,
-          unit_id: unitId || null,
-        }),
-      });
-      const session = { access_token: data.access_token, user: data.user };
-      saveStoredSession(session);
-      return session;
-    } catch {
-      const fallbackSession = {
-        access_token: null,
-        user: {
-          user_id: userId,
-          role,
-          display_name: displayName || userId,
-          unit_id: unitId || null,
-          permissions: [],
-        },
-        offline_mode: true,
-      };
-      saveStoredSession(fallbackSession);
-      return fallbackSession;
+  workspace: fields => account('workspace',fields),
+  restore: () => officialLogin ? Promise.resolve(getStoredSession()) : account('session'),
+
+  login: async ({ userId, role, password, register, displayName, staffId }) => {
+    const payload = { user_id: userId, role, password };
+    if (!officialLogin) {
+      if (role === 'citizen' || isBusinessRole(role)) {
+        return account(register ? 'register' : 'login', { ...payload, staffId, display_name: displayName });
+      }
+      throw new Error('Staff accounts require organization access.');
     }
+    const post = (path, body) => apiFetch(path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (register) {
+      if (role !== 'citizen') throw new Error('Staff accounts must be issued by your organization.');
+      await post('/auth/register', { user_id: userId, password, display_name: displayName });
+    }
+    const data = await post('/auth/login', payload);
+    if (!data.access_token || data.user?.role !== role || data.user.user_id !== userId ||
+        data.user.is_demo !== false || !data.user.roles?.includes(role)) {
+      throw new Error('Account or assigned role could not be verified.');
+    }
+    const session = { access_token: data.access_token, user: data.user };
+    saveStoredSession(session);
+    return session;
   },
 
-  logout: () => {
+  logout: async () => {
+    if (!officialLogin) return account('logout');
+    if (getStoredSession()?.access_token) apiFetch('/auth/logout', { method: 'POST' }).catch(() => {});
     saveStoredSession(null);
   },
 
@@ -305,11 +315,12 @@ export const api = {
 
   // ----------------- INCIDENTS & COLLABORATION -----------------
 
-  getIncidents: async (region = 'lucknow', disasterType = 'flood') => {
+  getIncidents: async (region = 'lucknow', disasterType = 'flood', options = {}) => {
     try {
       const data = await apiFetch(`/incidents?region_id=${region}&disaster_type=${disasterType}`, {}, 1500);
       return Array.isArray(data) ? data : (data.incidents || []);
     } catch {
+      if (options.liveOnly) return [];
       const preset = CITY_PRESETS.find((p) => p.id === region);
       if (!preset) return [];
       return dynamicIncidents.filter(
@@ -604,14 +615,15 @@ export const api = {
     return { synced, remaining: remaining.length, items: remaining };
   },
 
-  getFieldReports: async (regionId = null, status = null) => {
+  getFieldReports: async (regionId = null, status = null, strict = false) => {
     try {
       const params = new URLSearchParams();
       if (regionId) params.set('region_id', regionId);
       if (status) params.set('status', status);
-      const data = await apiFetch(`/reports/field?${params.toString()}`);
+      const data = await apiFetch(`/reports/field?${params.toString()}`,{},strict?20000:5000);
       return data.reports || [];
-    } catch {
+    } catch (error) {
+      if(strict)throw error;
       return localFieldReports;
     }
   },
@@ -726,10 +738,11 @@ export const api = {
     const destNode = NETWORK_NODES[target];
     const customOrigin = options?.originCoords; // [lon, lat]
     const customDest = options?.destCoords; // [lon, lat]
-    const originLat = customOrigin ? customOrigin[1] : origNode?.lat;
-    const originLon = customOrigin ? customOrigin[0] : origNode?.lon;
-    const destLat = customDest ? customDest[1] : destNode?.lat;
-    const destLon = customDest ? customDest[0] : destNode?.lon;
+    const start=point(customOrigin ?? [origNode?.lon, origNode?.lat]);
+    const end=point(customDest ?? [destNode?.lon, destNode?.lat]);
+    if(!start || !end) return endpointsOnly(start,end);
+    const [originLon,originLat]=start;
+    const [destLon,destLat]=end;
 
     const backendVehicleMap = {
       ndrf_truck: 'rescue_truck',
@@ -758,6 +771,7 @@ export const api = {
             dest_lat: destLat,
             dest_lon: destLon,
             vehicle_type: backendVehicle,
+            travel_mode: options.travelMode || 'auto',
             disaster_type: disasterType === 'auto' || disasterType === 'multi-hazard' || disasterType === 'not_sure' ? 'flood' : disasterType,
             severity: options?.severity || 3,
             water_depth_cm: waterDepth,
@@ -765,7 +779,8 @@ export const api = {
             debris_level: debris,
           }),
         }, 4500);
-        if (res?.safe_corridor && res.is_road_verified) {
+        if (res?.both_routes_closed) return res;
+        if (res?.safe_corridor && res.is_road_verified && connects(res.safe_corridor.coordinates,start,end)) {
           const normalizedSegs = (res.safe_corridor.segments || []).map((s) => {
             const distKm = s.distance_km ?? s.length_km ?? (s.length_m ? Math.round((s.length_m / 1000) * 100) / 100 : 0.2);
             const durMin =
@@ -806,7 +821,7 @@ export const api = {
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const osrmUrl = `${OSRM_BASE}/route/v1/${osrmProfile}/${originLon},${originLat};${destLon},${destLat}?overview=full&geometries=geojson&steps=true&alternatives=true`;
-          const r = await fetch(osrmUrl, { signal: AbortSignal.timeout(5000 + attempt * 3000) });
+          const r = await fetch(osrmUrl, { signal: AbortSignal.timeout(10000 + attempt * 3000) });
           if (r.status === 429) {
             osrmError = 'rate_limited';
             await new Promise((res) => setTimeout(res, 400 * (attempt + 1)));
@@ -817,7 +832,7 @@ export const api = {
             continue;
           }
           const parsed = await r.json();
-          if (!parsed?.routes?.[0]?.geometry?.coordinates?.length) {
+          if (!connects(parsed?.routes?.[0]?.geometry?.coordinates,start,end)) {
             osrmError = 'empty_routes';
             break;
           }
@@ -856,7 +871,7 @@ export const api = {
           });
         const totalDist = Math.round((primaryRoute.distance / 1000) * 10) / 10;
         const totalMin = computeConsistentEta(totalDist, vehicle, 0.85);
-        const altRoute = osrmData?.routes?.[1];
+        const altRoute = connects(osrmData.routes[1]?.geometry?.coordinates,start,end) ? osrmData.routes[1] : null;
         const altDist = altRoute ? Math.round((altRoute.distance / 1000) * 10) / 10 : 0;
         return {
           success: true,
@@ -866,7 +881,7 @@ export const api = {
           straight_line_km: straightLineKm,
           is_cross_city: isCrossCity,
           has_distinct_backup: Boolean(altRoute?.geometry?.coordinates?.length > 1),
-          banner: 'Road geometry from OSRM; live flood hazards estimated.',
+          banner: 'Road directions from OSRM. Flooding and closures are unverified.',
           safe_corridor: {
             coordinates: primaryRoute.geometry.coordinates,
             total_distance_km: totalDist,
@@ -889,30 +904,10 @@ export const api = {
         };
       }
 
-      // Straight-line degraded fallback when both backend & OSRM fail
-      const fallback = computeUnifiedRoute(source, target, vehicle, waterDepth, damage, debris, incidents || dynamicIncidents);
-      return {
-        ...fallback,
-        straight_line_km: straightLineKm || fallback.straight_line_km || 0,
-        is_cross_city: isCrossCity || Boolean(fallback.is_cross_city),
-        source: 'estimated',
-        data_quality: 'estimated_fallback',
-        is_road_verified: false,
-        osrm_error: osrmError || 'osrm_unavailable',
-        banner: 'Road routing unavailable. Straight-line reference only',
-      };
+      // Do not substitute unrelated sample nodes when routing services fail.
+      return endpointsOnly(start,end,osrmError);
     }
-
-    const fallback = computeUnifiedRoute(source, target, vehicle, waterDepth, damage, debris, incidents || dynamicIncidents);
-    return {
-      ...fallback,
-      straight_line_km: straightLineKm || fallback.straight_line_km || 0,
-      is_cross_city: isCrossCity || Boolean(fallback.is_cross_city),
-      source: 'estimated',
-      data_quality: 'estimated_fallback',
-      is_road_verified: false,
-      banner: 'Road routing unavailable. Straight-line reference only',
-    };
+    return endpointsOnly(start,end);
   },
 
   sendCivilianSOS: async (data) => {
@@ -924,10 +919,9 @@ export const api = {
       });
     } catch {
       return {
-        success: true,
+        success: false,
         status: 'OFFLINE_FALLBACK',
-        sos_id: 'SOS-' + Math.floor(100000 + Math.random() * 900000),
-        delivery_status: 'queued_local_offline_dial_112_108',
+        delivery_status: 'unconfirmed',
         message: 'Backend unreachable. Use offline 112 / 108 dialer or SMS fallback below.',
         offline_fallback: {
           dial_112: 'tel:112',

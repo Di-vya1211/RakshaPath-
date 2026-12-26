@@ -6,6 +6,12 @@ import { getDisplayEta, getRouteState } from '../api/reportUtils';
  * Lightweight 2D SVG map & text-based route fallback when WebGL2 is unsupported
  * or MapLibre GL fails to initialize.
  */
+const risk = {
+  RED: ['#b91c1c','High','×'], ORANGE: ['#c2410c','Warning','!'],
+  YELLOW: ['#a16207','Caution','△'], GREEN: ['#047857','No known hazard','✓'],
+  GREY: ['#475569','Unknown','?']
+};
+
 export default function Fallback2DMap({
   regionCenter = [80.9462, 26.8467],
   routeData = null,
@@ -94,6 +100,10 @@ export default function Fallback2DMap({
         </button>
       </div>
 
+      <div className="flex flex-wrap gap-2 px-3 py-1 text-[11px] bg-white">
+        {Object.entries(risk).map(([key,[color,label,sym]]) =>
+          <span key={key} style={{color}}>{sym} {label}</span>)}
+      </div>
       {/* 2D SVG Canvas */}
       <div className="relative flex-1 min-h-[200px] bg-white">
         <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-full" role="img" aria-label="2D Fallback Route Map">
@@ -139,10 +149,12 @@ export default function Fallback2DMap({
           {(incidents || []).slice(0, 15).map((inc, i) => {
             if (inc.lon == null || inc.lat == null) return null;
             const [cx, cy] = project([inc.lon, inc.lat]);
+            const [color,label,symbol] = risk[inc.risk_category === 'GREEN' && (!inc.is_live_verified || inc.is_stale !== false)
+              ? 'GREY' : inc.risk_category] || risk.GREY;
             return (
               <g key={`inc-${i}`} transform={`translate(${cx},${cy})`}>
-                <circle r="7" fill="#DC2626" stroke="#fff" strokeWidth="2" />
-                <text x="0" y="3.5" textAnchor="middle" fill="#fff" fontSize="9" fontWeight="bold">!</text>
+                <title>{label}</title><circle r="7" fill={color} stroke="#fff" strokeWidth="2" />
+                <text x="0" y="3.5" textAnchor="middle" fill="#fff" fontSize="9" fontWeight="bold">{symbol}</text>
               </g>
             );
           })}

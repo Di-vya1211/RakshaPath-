@@ -35,3 +35,11 @@ video_temp/
 
 # Uploaded crew media
 backend/data/uploads/
+
+# Private configuration and local ML experiments
+.env.*
+!.env.example
+.ipynb_checkpoints/
+backend/ml/datasets/raw/
+backend/ml/datasets/processed/
+backend/ml/models/

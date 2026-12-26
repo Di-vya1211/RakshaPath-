@@ -3,6 +3,27 @@ import { createRoot } from 'react-dom/client';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import './index.css';
 import App from './App.jsx';
+import { roles } from './api/drill';
+import { officialLogin } from './api/accounts';
+const Drill = React.lazy(() => import('./components/Drill.jsx'));
+
+function demoRole(){
+  const role=window.location.hash.match(/^#\/demo\/([a-z_]+)$/)?.[1];
+  return !officialLogin && Object.hasOwn(roles,role) ? role : null;
+}
+
+function Root(){
+  const [role,setRole]=React.useState(demoRole);
+  React.useEffect(()=>{
+    const update=()=>setRole(demoRole());
+    window.addEventListener('hashchange',update);
+    return ()=>window.removeEventListener('hashchange',update);
+  },[]);
+  if (!role) return <App/>;
+  return <React.Suspense fallback={<p className="p-6">Opening practice dashboard…</p>}>
+    <Drill key={role} role={role}/>
+  </React.Suspense>;
+}
 
 class ErrorBoundary extends Component {
   constructor(props) {
@@ -39,6 +60,6 @@ class ErrorBoundary extends Component {
 
 createRoot(document.getElementById('root')).render(
   <ErrorBoundary>
-    <App />
+    <Root />
   </ErrorBoundary>
 );

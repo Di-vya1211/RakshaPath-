@@ -1,3 +1,4 @@
+import PinPicker from './PinPicker';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   PhoneCall,
@@ -18,9 +19,10 @@ import {
 import { api } from '../api/client';
 import { getDevicePosition } from '../api/geolocation';
 
-const CONTACTS_STORAGE_KEY = 'rakshapath_emergency_contacts';
+
 
 export default function CivilianSOSModal({
+  currentUser,
   isOpen = false,
   onClose = () => {},
   regionId = 'lucknow',
@@ -35,8 +37,8 @@ export default function CivilianSOSModal({
   const [landmark, setLandmark] = useState('');
   const [phoneNumber, setPhoneNumber] = useState('');
   const [userConfirmed, setUserConfirmed] = useState(false);
-  const [enableLiveShare, setEnableLiveShare] = useState(true);
-  const [notifyContacts, setNotifyContacts] = useState(true);
+  const [enableLiveShare, setEnableLiveShare] = useState(false);
+  const [notifyContacts, setNotifyContacts] = useState(false);
 
   const [gpsStatus, setGpsStatus] = useState(userGpsCoords ? 'granted' : 'idle');
   const [gpsError, setGpsError] = useState('');
@@ -47,6 +49,7 @@ export default function CivilianSOSModal({
     userGpsCoords ? { lat: userGpsCoords[1], lon: userGpsCoords[0] } : null
   );
 
+  const CONTACTS_STORAGE_KEY = 'rakshapath_emergency_contacts' + (currentUser ? ':' + currentUser.user_id : '');
   const [contacts] = useState(() => {
     try {
       return JSON.parse(localStorage.getItem(CONTACTS_STORAGE_KEY) || '[]');
@@ -60,19 +63,25 @@ export default function CivilianSOSModal({
   const [sosResult, setSosResult] = useState(null);
   const countdownTimerRef = useRef(null);
 
+  const locationRequest = useRef(0);
   const handleAcquireGPS = async () => {
+    const id = ++locationRequest.current;
+    setCoords(null);
+    setLocationSource('unset');
     setGpsError('');
     setGpsStatus('requesting');
     try {
       const { pos } = await getDevicePosition();
+      if (id !== locationRequest.current) return;
       setCoords({ lat: pos.coords.latitude, lon: pos.coords.longitude });
       setLocationSource('gps');
       setGpsAccuracyM(pos.coords.accuracy != null ? Math.round(pos.coords.accuracy) : null);
       setGpsTimestamp(new Date(pos.timestamp || Date.now()).toLocaleTimeString());
       setGpsStatus('granted');
     } catch (err) {
+      if (id !== locationRequest.current) return;
       setGpsStatus(err?.state || 'denied');
-      setGpsError(err?.message || 'GPS unavailable. Call 112 directly or confirm an approximate area + landmark below.');
+      setGpsError(err?.message || 'GPS unavailable. Call 112 directly or confirm a pin and landmark below.');
     }
   };
 
@@ -84,17 +93,17 @@ export default function CivilianSOSModal({
         countdownTimerRef.current = null;
       }
       setCountdown(null);
+      setCoords(null);
+      setLocationSource('unset');
+      setUserConfirmed(false);
+      setNotifyContacts(false);
+      setEnableLiveShare(false);
+      setSosResult(null);
       return;
     }
-    if (userGpsCoords && Array.isArray(userGpsCoords) && userGpsCoords.length >= 2) {
-      setCoords({ lat: userGpsCoords[1], lon: userGpsCoords[0] });
-      setLocationSource('gps');
-      setGpsStatus('granted');
-      setGpsTimestamp(new Date().toLocaleTimeString());
-    } else if (locationSource === 'unset') {
-      handleAcquireGPS();
-    }
-  }, [isOpen, userGpsCoords]);
+    handleAcquireGPS();
+    return () => { ++locationRequest.current; };
+  }, [isOpen]);
 
   useEffect(() => {
     return () => {
@@ -120,9 +129,9 @@ export default function CivilianSOSModal({
     { id: 'other_emergency', label: 'Other Emergency', icon: AlertCircle, color: 'text-[#737373]' },
   ];
 
-  const handleConfirmManualArea = () => {
-    if (!regionCenter || regionCenter.length < 2) return;
-    setCoords({ lat: regionCenter[1], lon: regionCenter[0] });
+  const handleConfirmManualArea = (pin) => {
+    ++locationRequest.current;
+    setCoords(pin);
     setLocationSource('manual_area');
     setGpsAccuracyM(null);
     setGpsTimestamp(new Date().toLocaleTimeString());
@@ -155,7 +164,7 @@ export default function CivilianSOSModal({
         enable_live_share: enableLiveShare && locationSource === 'gps',
       });
       setSosResult(res);
-      onReportSubmitted();
+      if (res?.sos_id && res.success !== false) onReportSubmitted();
     } finally {
       setIsSubmitting(false);
     }
@@ -163,6 +172,7 @@ export default function CivilianSOSModal({
 
   const handleStartCountdown = (e) => {
     e.preventDefault();
+    if (isDemoMode) { setSosResult({ demo: true }); return; }
     if (!userConfirmed || !coords) return;
     if (countdownTimerRef.current) clearInterval(countdownTimerRef.current);
     setCountdown(3);
@@ -188,7 +198,7 @@ export default function CivilianSOSModal({
     setCountdown(null);
   };
 
-  const isDemoMode = operatingMode !== 'live';
+  const isDemoMode = operatingMode !== 'live' || import.meta.env.VITE_AUTHORIZED_DISPATCH !== 'true';
   const hasLocationConfirmed = Boolean(coords && (locationSource === 'gps' || (locationSource === 'manual_area' && landmark.trim().length > 0)));
 
   return (
@@ -210,7 +220,7 @@ export default function CivilianSOSModal({
                   {isDemoMode ? 'Demo Mode' : 'Operational'}
                 </span>
               </div>
-              <p className="text-xs text-[#737373]">Instant 112/108 Calling &amp; Confirmed SOS Request</p>
+              <p className="text-xs text-[#737373]">{isDemoMode ? 'Demo only. This form cannot send help. Use the call buttons below.' : 'Emergency calls and SOS requests'}</p>
             </div>
           </div>
           <button
@@ -244,11 +254,15 @@ export default function CivilianSOSModal({
             ))}
           </div>
 
-          {sosResult ? (
+          {sosResult && (!sosResult.sos_id || sosResult.success === false) ? (
+            <div role="alert" className="p-4 rounded-2xl bg-amber-50 text-amber-900 font-bold">
+              {sosResult.demo ? 'Demo only. Nothing was sent.' : 'SOS delivery unconfirmed.'} No dispatch confirmed. Use the call buttons above.
+            </div>
+          ) : sosResult ? (
             <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 space-y-3 text-xs">
               <div className="flex items-center gap-2 text-emerald-800 font-bold text-sm">
                 <CheckCircle2 className="w-5 h-5" />
-                <span>SOS Request Created: {sosResult.sos_id || 'Local Fallback'}</span>
+                <span>SOS Request Created: {sosResult.sos_id}</span>
               </div>
               <div className="text-[#202124] space-y-1">
                 <div>
@@ -312,7 +326,7 @@ export default function CivilianSOSModal({
                         {locationSource === 'gps'
                           ? 'Device GPS Confirmed'
                           : locationSource === 'manual_area'
-                          ? 'Manual Approximate Area Confirmed'
+                          ? 'Manually selected pin'
                           : `GPS Location (${gpsStatus.toUpperCase()})`}
                       </span>
                     </div>
@@ -351,15 +365,7 @@ export default function CivilianSOSModal({
                       placeholder="Enter exact landmark, street, or house/building name *"
                       className="w-full px-3 py-2 rounded-xl bg-white border border-[#F0E5DD] text-[#202124] outline-none focus:border-[#F28C45]"
                     />
-                    {regionCenter && locationSource !== 'manual_area' && (
-                      <button
-                        type="button"
-                        onClick={handleConfirmManualArea}
-                        className="text-[11px] font-bold text-[#E87532] hover:underline"
-                      >
-                        Confirm selected city area + landmark (when GPS is unavailable)
-                      </button>
-                    )}
+                    <PinPicker center={regionCenter} onConfirm={handleConfirmManualArea} />
                   </div>
                 )}
               </div>
@@ -453,7 +459,7 @@ export default function CivilianSOSModal({
                   onChange={(e) => setUserConfirmed(e.target.checked)}
                   className="accent-red-600"
                 />
-                <span>I confirm this is a real emergency request.</span>
+                <span>{isDemoMode ? 'I understand this is a demo only.' : 'I confirm this is a real emergency request.'}</span>
               </label>
 
               {countdown !== null ? (
@@ -473,7 +479,7 @@ export default function CivilianSOSModal({
                   className="w-full py-3 px-4 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-40 text-white font-bold flex items-center justify-center gap-2 transition"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span>{isSubmitting ? 'Sending SOS Request...' : 'Send Confirmed SOS Request'}</span>
+                  <span>{isDemoMode ? 'Preview demo SOS' : isSubmitting ? 'Sending SOS Request...' : 'Send Confirmed SOS Request'}</span>
                 </button>
               )}
             </form>

@@ -1287,13 +1287,13 @@ export const INITIAL_INCIDENTS = [
 ];
 
 export const CITY_PRESETS = [
-  { id: 'delhi', name: 'Delhi NCR', state: 'Delhi NCR', district: 'New Delhi', coords: [77.2090, 28.6139], defaultOrigin: 'DL_CP_CHOKE', defaultDest: 'DL_AIIMS' },
-  { id: 'prayagraj', name: 'Prayagraj', state: 'Uttar Pradesh', district: 'Prayagraj', coords: [81.8463, 25.4358], defaultOrigin: 'PRY_CIVIL_LINES', defaultDest: 'PRY_SRN_HOSP' },
+  { id: 'delhi', name: 'Delhi NCR', state: 'Delhi NCR', district: 'New Delhi', coords: [77.2090, 28.6139], defaultOrigin: 'DEL_HQ', defaultDest: 'DEL_AIIMS' },
+  { id: 'prayagraj', name: 'Prayagraj', state: 'Uttar Pradesh', district: 'Prayagraj', coords: [81.8463, 25.4358], defaultOrigin: 'UP_SANGAM_RELIEF_CAMP', defaultDest: 'UP_SRN_HOSP_PRYJ' },
   { id: 'lucknow', name: 'Lucknow', state: 'Uttar Pradesh', district: 'Lucknow', coords: [80.9462, 26.8467], defaultOrigin: 'UP_GOMTI_CHOKE', defaultDest: 'UP_SGPGI_LKO' },
   { id: 'agra', name: 'Agra', state: 'Uttar Pradesh', district: 'Agra', coords: [78.0081, 27.1767], defaultOrigin: 'UP_TAJ_RELIEF', defaultDest: 'UP_AGRA_HOSP' },
-  { id: 'varanasi', name: 'Varanasi', state: 'Uttar Pradesh', district: 'Varanasi', coords: [82.9739, 25.3176], defaultOrigin: 'UP_GHAT_STAGING', defaultDest: 'UP_BHU_TRAUMA' },
-  { id: 'dehradun', name: 'Dehradun', state: 'Uttarakhand', district: 'Dehradun', coords: [78.0322, 30.3165], defaultOrigin: 'UK_CLOCK_TOWER', defaultDest: 'UK_DOON_HOSP' },
-  { id: 'mumbai', name: 'Mumbai', state: 'Maharashtra', district: 'Mumbai', coords: [72.8777, 19.0760], defaultOrigin: 'MH_SION_CHOKE', defaultDest: 'MH_KEM_HOSP' }
+  { id: 'varanasi', name: 'Varanasi', state: 'Uttar Pradesh', district: 'Varanasi', coords: [82.9739, 25.3176], defaultOrigin: 'UP_VARANASI_GHATS_SAR', defaultDest: 'UP_BHU_TRAUMA' },
+  { id: 'dehradun', name: 'Dehradun', state: 'Uttarakhand', district: 'Dehradun', coords: [78.0322, 30.3165], defaultOrigin: 'UK_DEHRADUN_HQ', defaultDest: 'UK_DOON_HOSP' },
+  { id: 'mumbai', name: 'Mumbai', state: 'Maharashtra', district: 'Mumbai', coords: [72.8777, 19.0760], defaultOrigin: 'MH_BKC_SHELTER', defaultDest: 'MH_KEM_HOSPITAL' }
 ];
 
 /**

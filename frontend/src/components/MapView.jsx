@@ -369,9 +369,9 @@ export default function MapView({
           <div style="font-weight:700; font-size:13px; color:#34d399; margin-bottom:4px;">${h.name}</div>
           <div style="font-size:11px; color:#94a3b8; margin-bottom:6px;">Emergency Relief & Medical Hub</div>
           <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px; font-size:11px;">
-            <div style="background:#1e293b; padding:4px 6px; border-radius:4px;">Trauma Beds: <b style="color:#38bdf8;">${h.beds_trauma_avail ?? 12}</b></div>
-            <div style="background:#1e293b; padding:4px 6px; border-radius:4px;">ICU Beds: <b style="color:#a78bfa;">${h.beds_icu_avail ?? 15}</b></div>
-            <div style="background:#1e293b; padding:4px 6px; border-radius:4px; grid-column:span 2;">General Beds: <b style="color:#4ade80;">${h.beds_general_avail ?? 60}</b></div>
+            <div style="background:#1e293b; padding:4px 6px; border-radius:4px;">Trauma Beds: <b style="color:#38bdf8;">${h.bed_availability_verified && Number.isInteger(h.beds_trauma_avail) ? h.beds_trauma_avail : 'Unknown'}</b></div>
+            <div style="background:#1e293b; padding:4px 6px; border-radius:4px;">ICU Beds: <b style="color:#a78bfa;">${h.bed_availability_verified && Number.isInteger(h.beds_icu_avail) ? h.beds_icu_avail : 'Unknown'}</b></div>
+            <div style="background:#1e293b; padding:4px 6px; border-radius:4px; grid-column:span 2;">General Beds: <b style="color:#4ade80;">${h.bed_availability_verified && Number.isInteger(h.beds_general_avail) ? h.beds_general_avail : 'Unknown'}</b></div>
           </div>
         </div>
       `);
@@ -427,9 +427,9 @@ export default function MapView({
     // 3. Incident Markers (5-Colour Risk Classification + Colour-blind Icons)
     (Array.isArray(incidents) ? incidents : []).forEach((inc) => {
       if (inc.lat == null || inc.lon == null) return;
-      const riskCat = String(inc.risk_category || (
+      const riskCat = inc.risk_category === 'GREEN' && (!inc.is_live_verified || inc.is_stale !== false) ? 'GREY' : String(inc.risk_category || (
         inc.severity === 'Critical' || inc.severity === 'P1' ? 'RED' :
-        inc.severity === 'High' || inc.severity === 'P2' ? 'ORANGE' : 'YELLOW'
+        inc.severity === 'High' || inc.severity === 'P2' ? 'ORANGE' : inc.severity ? 'YELLOW' : 'GREY'
       )).toUpperCase();
       if (riskFilter !== 'ALL' && riskCat !== riskFilter) return;
 
