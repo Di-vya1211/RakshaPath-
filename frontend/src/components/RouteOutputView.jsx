@@ -38,6 +38,7 @@ import {
 } from '../api/navigationUtils';
 import { checkVoiceAvailability, speakVoiceAlert, stopVoiceAlert } from '../api/voiceAlerts';
 import { getVehicleNavProfile, computeVehicleEtaMin, getProviderVehicleCapability } from '../api/vehicleNavigation';
+import { buildDemoClosuresForRoute, formatDistanceAhead } from '../api/demoClosures';
 import { VEHICLE_PROFILES } from '../api/embeddedEngine';
 import { deriveRouteStatus, filterFacilitiesNearRoute, getDisplayEta, getRouteState } from '../api/reportUtils';
 import { t } from '../api/i18n';
@@ -89,6 +90,7 @@ export default function RouteOutputView({
   const [shelters, setShelters] = useState([]);
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState('');
+  const [showDemoClosures, setShowDemoClosures] = useState(false);
   const [shareDurationMin, setShareDurationMin] = useState(60);
   const [shareStatusMsg, setShareStatusMsg] = useState('');
   const stopWatchRef = useRef(null);
@@ -165,6 +167,16 @@ export default function RouteOutputView({
     offRouteCountRef.current = 0;
   }, [routeData]);
 
+  // Optional DEMO road closures: OFF by default, disabled in live mode, never mixed with real feed data
+  const demoClosures = useMemo(
+    () =>
+      buildDemoClosuresForRoute(routeData?.safe_corridor?.coordinates || [], {
+        operatingMode,
+        enabled: showDemoClosures,
+      }),
+    [routeData?.safe_corridor?.coordinates, operatingMode, showDemoClosures]
+  );
+
   // Build ranked candidate routes (primary + all alternatives)
   const routeCandidates = useMemo(() => {
     if (!routeData?.safe_corridor) return [];
@@ -179,8 +191,9 @@ export default function RouteOutputView({
         list.push({ label: a.label || `Alternative ${idx + 1}`, ...a });
       }
     });
-    return scoreAndRankAlternatives(list, feedIncidents);
-  }, [routeData, feedIncidents]);
+    // Pass only real feed incidents for safety/closure status; demo closures only affect optional preview badge
+    return scoreAndRankAlternatives(list, [...feedIncidents, ...demoClosures]);
+  }, [routeData, feedIncidents, demoClosures]);
 
   const activeCandidate = routeCandidates[selectedRouteIdx] || routeCandidates[0] || routeData?.safe_corridor || null;
   const matched = useMemo(() => {
@@ -193,6 +206,30 @@ export default function RouteOutputView({
   }, [feed, key, routeData, activeCandidate, originCoords, destCoords, showAlternativeFocus]);
   const activeAlerts = matched.alerts;
   const cityIncidents = matched.incidents.slice(0, 3);
+  const realClosuresOnRoute = useMemo(
+    () =>
+      matchClosuresToRoute(
+        matched.incidents || [],
+        activeCandidate?.coordinates || [],
+        0.3,
+        navPos
+      ),
+    [matched.incidents, activeCandidate?.coordinates, navPos]
+  );
+  const demoClosuresOnRoute = useMemo(
+    () =>
+      showDemoClosures && operatingMode !== 'live'
+        ? matchClosuresToRoute(demoClosures, activeCandidate?.coordinates || [], 0.3, navPos)
+        : [],
+    [showDemoClosures, operatingMode, demoClosures, activeCandidate?.coordinates, navPos]
+  );
+  const mapIncidents = useMemo(
+    () =>
+      showDemoClosures && operatingMode !== 'live' && demoClosures.length > 0
+        ? [...matched.incidents, ...demoClosures]
+        : matched.incidents,
+    [matched.incidents, demoClosures, showDemoClosures, operatingMode]
+  );
   const firstAlert = activeAlerts[0];
   const voiceText = firstAlert && (lang === 'hi'
     ? firstAlert.affected_corridor + ' के पास संभावित खतरा है। जानकारी की पुष्टि करें।'
@@ -457,7 +494,7 @@ export default function RouteOutputView({
           routeData={effectiveRouteData}
           hospitals={nearbyHospitals}
           fleet={currentUser?.role && currentUser.role !== 'citizen' ? fleet : []}
-          incidents={matched.incidents}
+          incidents={mapIncidents}
           originCoords={originCoords}
           destCoords={destCoords}
           originName={originName}
@@ -978,36 +1015,79 @@ export default function RouteOutputView({
           </div>
         )}
 
-        {/* Road Closure & Corridor Alerts (Derived from single source of truth) */}
-        <div className="p-3.5 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] space-y-2">
-          <div className="flex items-center justify-between">
+        {/* Road Closure & Corridor Alerts (real data strictly separated from optional DEMO preview) */}
+        <div className="p-3.5 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-bold text-[#202124] flex items-center gap-1.5">
               <ShieldAlert className="w-4 h-4 text-[#E87532]" />
               Road Closure &amp; Hazard Alerts
             </span>
             <span className="text-[10px] font-semibold text-[#737373]">
-              {showAlternativeFocus ? 'Near alternative' : 'Near route'} · Unverified
+              {showAlternativeFocus ? 'Near alternative' : 'Near route'} · {routeData?.is_road_verified ? 'Regional graph' : 'Closures unverified'}
             </span>
           </div>
-          <p className="text-xs text-[#737373]">Destination · {destName}{destinationArea ? ' · '+destinationArea.name : ''}</p>
+          <p className="text-xs text-[#737373]">
+            Destination · {destName}{destinationArea ? ' · ' + destinationArea.name : ''}
+          </p>
+
           {routeStatus.isBlocked ? (
             <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900">
               {routeStatus.reason}
             </div>
-          ) : activeAlerts.length === 0 && cityIncidents.length === 0 ? (
+          ) : realClosuresOnRoute.length === 0 && activeAlerts.length === 0 && cityIncidents.length === 0 ? (
             <p className="text-xs text-[#737373]">
-              {feed?.key!==key ? 'Checking route alerts…' :
-                'No matching road alerts available. Coverage is incomplete and road conditions are unconfirmed.'}
+              {feed?.key !== key
+                ? 'Checking route alerts…'
+                : 'No verified or reported road closures found near this route. Coverage is incomplete — do not assume roads are clear or safe.'}
             </p>
           ) : (
             <div className="space-y-1.5">
+              {realClosuresOnRoute.filter((c) => c.isBlocking).map((cl) => (
+                <div key={cl.id} className="p-2.5 rounded-xl bg-red-50 border border-red-300 text-xs text-red-950 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-extrabold">✖ ROAD CLOSED</span>
+                    <span className="px-1.5 py-0.5 rounded bg-red-200 text-red-900 text-[10px] font-bold">
+                      {cl.verification_status || 'REPORTED'}
+                    </span>
+                  </div>
+                  <div className="font-semibold">{cl.title || cl.affected_road || 'Reported closure'}</div>
+                  <div className="text-[11px] text-red-900">
+                    {formatDistanceAhead(cl.distanceAheadKm) || 'Near route'} • Avoid this corridor
+                  </div>
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {routeCandidates.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const altIdx = routeCandidates.findIndex((_, i) => i !== selectedRouteIdx);
+                          if (altIdx >= 0) {
+                            setSelectedRouteIdx(altIdx);
+                            setShowAlternativeFocus(false);
+                            setNavStepIdx(0);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-red-300 text-red-900 font-bold text-[11px]"
+                      >
+                        Switch to Alternative
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleRecalc}
+                      className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-bold text-[11px]"
+                    >
+                      Reroute
+                    </button>
+                  </div>
+                </div>
+              ))}
               {activeAlerts.slice(0, 2).map((a) => (
                 <div key={a.alert_id} className="p-2 rounded-xl bg-orange-50 border border-orange-200 text-xs text-orange-900">
                   <div className="font-bold">{a.areaLabel} · {a.affected_corridor}</div>
                   <div className="text-[11px]">{a.summary}</div>
                 </div>
               ))}
-              {cityIncidents.map((inc) => (
+              {cityIncidents.filter((inc) => !realClosuresOnRoute.some((c) => c.isBlocking && c.id === inc.id)).map((inc) => (
                 <div key={inc.id} className="p-2 rounded-xl bg-white border border-[#F0E5DD] text-xs">
                   <div className="font-semibold text-[#202124]">{inc.areaLabel} · {inc.title || inc.affected_road || inc.description || 'Reported incident'}</div>
                   <div className="text-[11px] text-[#737373]">
@@ -1015,6 +1095,76 @@ export default function RouteOutputView({
                   </div>
                 </div>
               ))}
+            </div>
+          )}
+
+          {/* Opt-in DEMO closure preview (strictly off by default, never mixed with real data, hidden in LIVE mode) */}
+          {operatingMode !== 'live' && (
+            <div className="pt-2 border-t border-[#F0E5DD] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-[#737373]">
+                  Testing only (not real data)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowDemoClosures((v) => !v)}
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold transition ${
+                    showDemoClosures
+                      ? 'bg-amber-100 border-amber-400 text-amber-950'
+                      : 'bg-white border-[#F0E5DD] text-[#202124] hover:border-[#F6B17A]'
+                  }`}
+                >
+                  {showDemoClosures ? 'Hide DEMO Closure' : 'Preview DEMO Closure'}
+                </button>
+              </div>
+              {showDemoClosures && (
+                <div className="space-y-1.5">
+                  {demoClosuresOnRoute.length > 0 ? (
+                    demoClosuresOnRoute.map((dc) => (
+                      <div key={dc.id} className="p-2.5 rounded-xl bg-amber-50 border-2 border-amber-400 text-xs text-amber-950 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-extrabold">✖ {dc.title}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-amber-300 text-amber-950 text-[10px] font-extrabold">
+                            DEMO
+                          </span>
+                        </div>
+                        <div className="text-[11px]">
+                          {formatDistanceAhead(dc.distanceAheadKm) || 'Along sample route'} • Simulated only, not a real closure.
+                        </div>
+                        {routeCandidates.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const altIdx = routeCandidates.findIndex(
+                                (c, i) => i !== selectedRouteIdx && c.demoBlockingCount === 0
+                              );
+                              const fallbackIdx = routeCandidates.findIndex((_, i) => i !== selectedRouteIdx);
+                              const nextIdx = altIdx >= 0 ? altIdx : fallbackIdx;
+                              if (nextIdx >= 0) {
+                                setSelectedRouteIdx(nextIdx);
+                                setShowAlternativeFocus(false);
+                                setNavStepIdx(0);
+                                setRerouteNotice({
+                                  reason: 'demo_closure',
+                                  text: 'Switched to alternative route (DEMO closure preview active).',
+                                  at: new Date().toISOString(),
+                                });
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-white border border-amber-500 text-amber-950 font-bold text-[11px]"
+                          >
+                            Switch to Alternative
+                          </button>
+                        )}
+                      </div>
+                    ))
+                  ) : (
+                    <div className="p-2 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-950">
+                      <b>DEMO:</b> Simulated closure is active on the primary corridor — this selected route avoids the DEMO point. Real road conditions remain unverified.
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
