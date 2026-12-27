@@ -122,10 +122,45 @@ class OpenMeteoWeatherAdapter(DataSourceAdapter):
         return res
 
 
+def _river_grid(data, lat, lon, synced_at):
+    """Check UTC day coverage. Grid proximity cannot establish a catchment match."""
+    def valid(x, limit):
+        return type(x) in (float, int) and math.isfinite(x) and abs(x) <= limit
+
+    a, b = data.get("latitude"), data.get("longitude")
+    if not all(valid(x, n) for x, n in ((lat, 90), (lon, 180), (a, 90), (b, 180))):
+        raise ValueError("Invalid requested or returned river grid coordinates")
+    if data.get("utc_offset_seconds") != 0:
+        raise ValueError("Expected a UTC daily series")
+    if data.get("daily_units", {}).get("river_discharge") not in ("m³/s", "m3/s"):
+        raise ValueError("Unexpected river discharge unit")
+    daily = data["daily"]
+    dates, flows = daily["time"], daily["river_discharge"]
+    if not isinstance(flows, list) or not flows or len(dates) != len(flows):
+        raise ValueError("Missing or mismatched daily river series")
+    today = datetime.fromisoformat(synced_at).astimezone(timezone.utc).date()
+    if dates != [(today + timedelta(days=i)).isoformat() for i in range(len(flows))]:
+        raise ValueError("Stale, future or discontinuous river forecast dates")
+    for value in flows:
+        if value is not None and (type(value) not in (int, float)
+                                  or not math.isfinite(value) or value < 0):
+            raise ValueError("Invalid river discharge")
+    h = (math.sin(math.radians(a - lat) / 2) ** 2
+         + math.cos(math.radians(lat)) * math.cos(math.radians(a))
+         * math.sin(math.radians(b - lon) / 2) ** 2)
+    return {
+        "requested_lat": lat, "requested_lon": lon,
+        "grid_lat": a, "grid_lon": b,
+        "grid_km": round(12742 * math.asin(math.sqrt(min(1, h))), 2),
+        "kind": "model_forecast", "catchment_verified": False,
+        "missing_days": flows.count(None), "daily": daily,
+    }
+
+
 class OpenMeteoFloodAdapter(DataSourceAdapter):
     source_id = "open_meteo_flood"
     source_name = "Open-Meteo GloFAS River Discharge Forecast"
-    category = "river_gauge"
+    category = "river_forecast"
     poll_interval_sec = 1800
     requires_credentials = False
 
@@ -137,16 +172,28 @@ class OpenMeteoFloodAdapter(DataSourceAdapter):
         )
         synced_at = _now_iso()
         try:
-            async with httpx.AsyncClient(timeout=4.5) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
+            import asyncio
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                for attempt in range(2):
+                    try:
+                        resp = await client.get(url)
+                        resp.raise_for_status()
+                        break
+                    except httpx.HTTPStatusError as err:
+                        if attempt or err.response.status_code not in (502, 503, 504):
+                            raise
+                    except (httpx.TimeoutException, httpx.NetworkError):
+                        if attempt:
+                            raise
+                    await asyncio.sleep(0.5)
                 data = resp.json()
 
-            daily = data.get("daily", {})
-            times = daily.get("time", [])
-            discharges = daily.get("river_discharge", [])
-            src_ts = times[0] if times else synced_at
-            discharge_val = float(discharges[0]) if discharges and discharges[0] is not None else None
+            synced_at = _now_iso()
+            raw = _river_grid(data, lat, lon, synced_at)
+            src_ts = raw["daily"]["time"][0]
+            discharge_val = raw["daily"]["river_discharge"][0]
+            if discharge_val is None:
+                raise ValueError("No river discharge for current UTC day")
 
             obs = {
                 "sensor_id": f"EXT-OMF-{region_id.upper()}",
@@ -155,34 +202,47 @@ class OpenMeteoFloodAdapter(DataSourceAdapter):
                 "discharge_cumecs": discharge_val,
                 "source_timestamp": str(src_ts),
                 "synced_at": synced_at,
-                "quality_flag": "ok" if discharge_val is not None else "delayed",
+                "quality_flag": "unverified_forecast",
                 "is_synthetic": False,
-                "raw": {"daily": daily},
+                "raw": raw,
             }
             save_sensor_observation(obs)
             res = AdapterFetchResult(
                 source_id=self.source_id,
                 source_name=self.source_name,
                 category=self.category,
-                status="connected" if discharge_val is not None else "degraded",
+                status="degraded" if raw["missing_days"] else "connected",
                 source_timestamp=str(src_ts),
                 last_sync_at=synced_at,
                 observations=[obs],
-                is_live_verified=discharge_val is not None,
+                is_live_verified=False,
             )
         except Exception as exc:
-            logger.warning("Open-Meteo Flood fetch unavailable for %s: %s", region_id, exc)
+            logger.warning("Open-Meteo Flood fetch unavailable for %s: %s", region_id, str(exc).strip() or type(exc).__name__)
             res = AdapterFetchResult(
                 source_id=self.source_id,
                 source_name=self.source_name,
                 category=self.category,
                 status="unavailable",
                 last_sync_at=synced_at,
-                error=str(exc),
+                error=str(exc).strip() or type(exc).__name__,
                 is_live_verified=False,
             )
         self.last_result = res
         return res
+
+    def get_health(self):
+        from raksh_path.core.hazard_schema import FRESHNESS_LIMITS_SECONDS
+
+        state = super().get_health()
+        if state["observations"]:
+            now = datetime.fromisoformat(_now_iso()).astimezone(timezone.utc)
+            age = (now - datetime.fromisoformat(state["last_sync_at"])).total_seconds()
+            if (not 0 <= age < FRESHNESS_LIMITS_SECONDS[self.source_id]
+                    or state["source_timestamp"] != now.date().isoformat()):
+                state.update(status="unavailable", observations=[], observations_count=0,
+                             is_live_verified=False, error="Expired river forecast cache")
+        return state
 
 
 class ConfiguredOfficialAdapter(DataSourceAdapter):
