@@ -173,6 +173,8 @@ app.add_middleware(
 
 from raksh_path.api.v1_router import v1_router
 app.include_router(v1_router)
+from raksh_path.api.ml_routes import router as ml_router
+app.include_router(ml_router)
 
 
 @app.get("/")
