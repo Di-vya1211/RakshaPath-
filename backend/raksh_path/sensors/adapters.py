@@ -5,6 +5,8 @@ IMD, CWC, NDMA/Sachet, Sentinel-1, ISRO/Bhuvan, and Google Flood Hub.
 Never pretends a source is connected when credentials or endpoints are absent/unreachable.
 """
 import os
+import math
+from datetime import timedelta
 import logging
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
@@ -21,6 +23,38 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _weather_window(data, synced_at):
+    """UTC model estimates. Hourly sums are labelled by the end of the interval."""
+    def utc(value):
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+    def amount(x):
+        if type(x) not in (int, float) or not math.isfinite(x) or x < 0:
+            raise ValueError("Missing or invalid weather amount")
+        return float(x)
+
+    if data.get("utc_offset_seconds") != 0:
+        raise ValueError("Expected UTC")
+    for field in ("rain", "precipitation"):
+        if data["hourly_units"][field] != "mm":
+            raise ValueError("Expected millimetres")
+    now = utc(synced_at)
+    current = utc(data["current"]["time"])
+    if not -300 <= (now - current).total_seconds() <= 3600:
+        raise ValueError("Weather timestamp outside allowed window")
+    end = now.replace(minute=0, second=0, microsecond=0)
+    hourly = data["hourly"]
+    times = [utc(t) for t in hourly["time"]]
+    if len(set(times)) != len(times) or not len(times) == len(hourly["rain"]) == len(hourly["precipitation"]):
+        raise ValueError("Duplicate or misaligned weather series")
+    index = {t: i for i, t in enumerate(times)}
+    rain = amount(hourly["rain"][index[end]])
+    forecast = [amount(hourly["precipitation"][index[end + timedelta(hours=h)]])
+                for h in range(1, 7)]
+    return end.isoformat(), rain, forecast
+
+
 class OpenMeteoWeatherAdapter(DataSourceAdapter):
     source_id = "open_meteo_weather"
     source_name = "Open-Meteo Weather & Precipitation Forecast"
@@ -33,7 +67,7 @@ class OpenMeteoWeatherAdapter(DataSourceAdapter):
             f"https://api.open-meteo.com/v1/forecast"
             f"?latitude={lat}&longitude={lon}"
             f"&current=precipitation,rain,weather_code,wind_speed_10m"
-            f"&hourly=precipitation,rain&forecast_days=1&timezone=UTC"
+            f"&hourly=precipitation,rain&forecast_days=2&timezone=UTC"
         )
         synced_at = _now_iso()
         try:
@@ -43,10 +77,7 @@ class OpenMeteoWeatherAdapter(DataSourceAdapter):
                 data = resp.json()
 
             current = data.get("current", {})
-            hourly = data.get("hourly", {})
-            src_ts = current.get("time") or synced_at
-            rain_now = float(current.get("rain", current.get("precipitation", 0.0)) or 0.0)
-            hourly_precip = hourly.get("precipitation", [])[:6]
+            src_ts, rain_now, hourly_precip = _weather_window(data, synced_at)
 
             obs = {
                 "sensor_id": f"EXT-OMW-{region_id.upper()}",
@@ -61,6 +92,8 @@ class OpenMeteoWeatherAdapter(DataSourceAdapter):
                     "wind_speed_10m_kph": current.get("wind_speed_10m"),
                     "weather_code": current.get("weather_code"),
                     "next_6h_precip_mm": hourly_precip,
+                    "model_current_time_utc": current["time"],
+                    "forecast_window": "six hourly slots starting at UTC hour floor",
                 },
             }
             save_sensor_observation(obs)
