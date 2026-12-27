@@ -33,8 +33,8 @@ class Point(BaseModel):
 
 @lru_cache(maxsize=1)
 def _model():
-    from raksh_path.core import rain_estimate
-    return rain_estimate, rain_estimate.load_local()
+    from raksh_path.core import portable_rain
+    return portable_rain, portable_rain.load_local()
 
 
 def _ready():
@@ -49,7 +49,7 @@ def _ready():
 def health():
     """Check locally generated model. Upstream weather connectivity is separate."""
     _ready()
-    return {"model":"rain_research_v1", "status":"ready", "research_only":True,
+    return {"model":"rain_research_v1", "status":"ready", "inference_backend":"portable_json", "research_only":True,
             "weather_provider":"not_checked", "flood_prediction":False}
 
 
