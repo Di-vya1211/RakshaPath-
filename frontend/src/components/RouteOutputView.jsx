@@ -36,7 +36,14 @@ import {
   shouldAutoReroute,
   isAllRoutesClosed,
 } from '../api/navigationUtils';
-import { checkVoiceAvailability, speakVoiceAlert, stopVoiceAlert } from '../api/voiceAlerts';
+import {
+  checkVoiceAvailability,
+  speakVoiceAlert,
+  speakVoiceEvent,
+  buildTurnInstruction,
+  repeatLastVoiceAlert,
+  stopVoiceAlert,
+} from '../api/voiceAlerts';
 import { getVehicleNavProfile, computeVehicleEtaMin, getProviderVehicleCapability } from '../api/vehicleNavigation';
 import { buildDemoClosuresForRoute, formatDistanceAhead } from '../api/demoClosures';
 import { VEHICLE_PROFILES } from '../api/embeddedEngine';
@@ -90,6 +97,7 @@ export default function RouteOutputView({
   const [shelters, setShelters] = useState([]);
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState('');
+  const [lastVoiceText, setLastVoiceText] = useState('');
   const [showDemoClosures, setShowDemoClosures] = useState(false);
   const [shareDurationMin, setShareDurationMin] = useState(60);
   const [shareStatusMsg, setShareStatusMsg] = useState('');
@@ -97,6 +105,35 @@ export default function RouteOutputView({
   const spokenAlertKeysRef = useRef(new Set());
   const offRouteCountRef = useRef(0);
   const lastRerouteAtRef = useRef(0);
+  const lastGpsErrorRef = useRef(false);
+  const arrivedSpokenRef = useRef(false);
+
+  const emitVoiceText = React.useCallback(
+    (text, opts = {}) => {
+      if (!text) return;
+      setLastVoiceText(text);
+      const res = speakVoiceAlert(text, lang, voiceMuted, opts);
+      if (!res.spoken && res.reason && res.reason !== 'Deduplicated recent alert.') {
+        setVoiceNotice(res.reason);
+      } else if (res.spoken) {
+        setVoiceNotice('');
+      }
+    },
+    [lang, voiceMuted]
+  );
+
+  const emitVoiceEvent = React.useCallback(
+    (eventType, opts = {}) => {
+      const res = speakVoiceEvent(eventType, lang, voiceMuted, opts);
+      if (res.text) setLastVoiceText(res.text);
+      if (!res.spoken && res.reason && res.reason !== 'Deduplicated recent alert.') {
+        setVoiceNotice(res.reason);
+      } else if (res.spoken) {
+        setVoiceNotice('');
+      }
+    },
+    [lang, voiceMuted]
+  );
 
   const isCrew = currentUser?.role === 'field_crew';
 
@@ -275,6 +312,10 @@ export default function RouteOutputView({
           state: 'locked',
         });
         setNavPos(nextLonLat);
+        if (lastGpsErrorRef.current) {
+          lastGpsErrorRef.current = false;
+          emitVoiceEvent('gps_signal_restored');
+        }
         setGpsMeta({
           accuracy_m: acc,
           heading: pos.coords.heading != null && Number.isFinite(pos.coords.heading) ? pos.coords.heading : null,
@@ -288,6 +329,10 @@ export default function RouteOutputView({
       },
       (err) => {
         const quality = classifyGpsQuality({ state: err?.state || 'unavailable' });
+        if (!lastGpsErrorRef.current) {
+          lastGpsErrorRef.current = true;
+          emitVoiceEvent('gps_signal_lost');
+        }
         setGpsMeta((prev) => ({
           ...prev,
           error: err?.message || 'GPS weak/unavailable — showing last known position.',
@@ -303,7 +348,7 @@ export default function RouteOutputView({
         stopWatchRef.current = null;
       }
     };
-  }, [isNavigating, lang, activeTrip?.shareId]);
+  }, [isNavigating, lang, activeTrip?.shareId, emitVoiceEvent]);
 
   // Live step progression + off-route detection & automatic rerouting
   useEffect(() => {
@@ -316,7 +361,16 @@ export default function RouteOutputView({
       routeCoords: activeCandidate.coordinates,
       prevIdx: navStepIdx,
     });
-    if (stepRes.stepIdx !== navStepIdx) setNavStepIdx(stepRes.stepIdx);
+    if (stepRes.stepIdx !== navStepIdx) {
+      setNavStepIdx(stepRes.stepIdx);
+      const nextSeg = (activeCandidate.segments || [])[stepRes.stepIdx];
+      const prompt = buildTurnInstruction(nextSeg, lang, stepRes.distanceToNextTurnM);
+      if (prompt) emitVoiceText(prompt);
+    }
+    if (stepRes.hasArrived && !arrivedSpokenRef.current) {
+      arrivedSpokenRef.current = true;
+      emitVoiceEvent('destination_reached', { force: true });
+    }
     setDistToNextTurnM(stepRes.distanceToNextTurnM);
 
     const offRes = computeOffRouteStatus({
@@ -377,16 +431,54 @@ export default function RouteOutputView({
     onRecalculate,
   ]);
 
+  // Check voice availability whenever language changes (explicitly warns if no Hindi voice)
+  useEffect(() => {
+    const avail = checkVoiceAvailability(lang);
+    setVoiceNotice(avail.available ? '' : avail.reason);
+  }, [lang]);
+
+  // Announce all-routes-closed safety warning
+  useEffect(() => {
+    if (!allRoutesClosed) return;
+    emitVoiceEvent('all_routes_closed', { force: true });
+  }, [allRoutesClosed, emitVoiceEvent]);
+
+  // Announce reroutes and manual/auto route switches
+  useEffect(() => {
+    if (!rerouteNotice?.reason) return;
+    if (rerouteNotice.reason === 'road_closure') emitVoiceEvent('road_closure_ahead', { force: true });
+    else if (rerouteNotice.reason === 'demo_closure') emitVoiceEvent('demo_closure_ahead', { force: true });
+    else if (rerouteNotice.reason === 'off_route') emitVoiceEvent('off_route', { force: true });
+    else if (rerouteNotice.reason === 'manual_switch') emitVoiceEvent('switched_to_alternative', { force: true });
+  }, [rerouteNotice?.at, rerouteNotice?.reason, emitVoiceEvent]);
+
+  // Announce real closures ahead when navigating or demo closure when toggled ON
+  useEffect(() => {
+    const firstReal = realClosuresOnRoute.find((c) => c.isBlocking);
+    if (firstReal && isNavigating) {
+      const k = `closure:${firstReal.id}`;
+      if (!spokenAlertKeysRef.current.has(k)) {
+        spokenAlertKeysRef.current.add(k);
+        emitVoiceEvent('road_closure_ahead', { force: true });
+      }
+    }
+  }, [realClosuresOnRoute, isNavigating, emitVoiceEvent]);
+
+  useEffect(() => {
+    if (showDemoClosures && operatingMode !== 'live' && demoClosuresOnRoute.length > 0) {
+      emitVoiceEvent('demo_closure_ahead', { force: true });
+    }
+  }, [showDemoClosures, operatingMode, demoClosuresOnRoute.length, emitVoiceEvent]);
+
   // Deduplicated voice alert on new route-relevant alerts (alert_id + version)
   useEffect(() => {
-    if (!isNavigating || voiceMuted || showAlternativeFocus) return;
+    if (!isNavigating || showAlternativeFocus) return;
     if (!voiceText || !firstAlert) return;
     const alertKey = voiceText + ':' + (firstAlert.version ?? 1);
     if (spokenAlertKeysRef.current.has(alertKey)) return;
     spokenAlertKeysRef.current.add(alertKey);
-    const res = speakVoiceAlert(voiceText, lang, voiceMuted);
-    if (!res.spoken && res.reason) setVoiceNotice(res.reason);
-  }, [isNavigating, voiceMuted, firstAlert, voiceText, lang, showAlternativeFocus]);
+    emitVoiceText(voiceText);
+  }, [isNavigating, firstAlert, voiceText, showAlternativeFocus, emitVoiceText]);
 
   const safe = activeCandidate || routeData?.safe_corridor;
   const alt = effectiveRouteData?.shortest_naive;
@@ -1337,36 +1429,73 @@ export default function RouteOutputView({
           </div>
           {shareStatusMsg && <div className="text-[11px] text-[#737373]">{shareStatusMsg}</div>}
 
-          <div className="pt-2 border-t border-[#F0E5DD] flex flex-wrap items-center justify-between gap-2">
-            <span className="font-bold text-[#202124]">Voice Alerts ({lang === 'hi' ? 'Hindi' : 'English'})</span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !voiceMuted;
-                  setVoiceMuted(next);
-                  if (next) stopVoiceAlert();
-                }}
-                className="px-2.5 py-1 rounded-lg bg-white border border-[#F0E5DD] font-bold text-[11px] inline-flex items-center gap-1"
-              >
-                {voiceMuted ? <VolumeX className="w-3.5 h-3.5 text-red-600" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-700" />}
-                <span>{voiceMuted ? 'Muted' : 'Audio On'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={!voiceText || voiceMuted}
-                onClick={() => {
-                  if (!voiceText || voiceMuted) return;
-                  const res = speakVoiceAlert(voiceText, lang, false, {force:true});
-                  if (!res.spoken && res.reason) setVoiceNotice(res.reason);
-                }}
-                className="px-2.5 py-1 rounded-lg bg-[#FCE9DD] text-[#9A3412] font-bold text-[11px]"
-              >
-                Repeat
-              </button>
+          <div className="pt-2 border-t border-[#F0E5DD] space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-bold text-[#202124]">
+                {t(lang, 'voice_alerts')} ({lang === 'hi' ? 'हिन्दी / Hindi' : 'English'})
+              </span>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !voiceMuted;
+                    setVoiceMuted(next);
+                    if (next) stopVoiceAlert();
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-white border border-[#F0E5DD] font-bold text-[11px] inline-flex items-center gap-1"
+                >
+                  {voiceMuted ? <VolumeX className="w-3.5 h-3.5 text-red-600" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-700" />}
+                  <span>{voiceMuted ? t(lang, 'voice_muted') : t(lang, 'voice_on')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const sample =
+                      segments[navStepIdx]
+                        ? buildTurnInstruction(segments[navStepIdx], lang, distToNextTurnM)
+                        : lang === 'hi'
+                        ? 'आगे सड़क बंदी की जाँच करें। सावधानी से चलें।'
+                        : 'Check ahead for road closures and proceed with caution.';
+                    emitVoiceText(sample, { force: true });
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-white border border-[#F0E5DD] text-[#202124] font-bold text-[11px]"
+                >
+                  {t(lang, 'voice_test')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fallbackText =
+                      voiceText ||
+                      (segments[navStepIdx] ? buildTurnInstruction(segments[navStepIdx], lang, distToNextTurnM) : '');
+                    const res = repeatLastVoiceAlert(voiceMuted);
+                    if (res.text) setLastVoiceText(res.text);
+                    if (!res.spoken && res.reason === 'No previous voice instruction.' && fallbackText) {
+                      emitVoiceText(fallbackText, { force: true });
+                    } else if (!res.spoken && res.reason) {
+                      setVoiceNotice(res.reason);
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[#FCE9DD] text-[#9A3412] font-bold text-[11px]"
+                >
+                  {t(lang, 'voice_repeat')}
+                </button>
+              </div>
             </div>
+            {voiceNotice && (
+              <div role="status" className="p-2 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-950 font-medium">
+                {voiceNotice}
+              </div>
+            )}
+            {lastVoiceText && (
+              <div className="p-2 rounded-xl bg-white border border-[#F0E5DD] text-[11px] text-[#202124]">
+                <span className="font-bold text-[#E87532] mr-1">
+                  {lang === 'hi' ? 'अलर्ट टेक्स्ट:' : 'Alert text:'}
+                </span>
+                {lastVoiceText}
+              </div>
+            )}
           </div>
-          {voiceNotice && <div className="text-[11px] text-amber-800">{voiceNotice}</div>}
         </div>
       </div>
     </div>
