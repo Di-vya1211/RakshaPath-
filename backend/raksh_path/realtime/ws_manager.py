@@ -15,33 +15,48 @@ from raksh_path.core.security import normalize_role, verify_access_token
 
 logger = logging.getLogger("raksh_path.ws")
 
+ALL_13_ROLES: Set[str] = {
+    "citizen", "driver", "field_crew", "dispatcher", "commander", "admin",
+    "company_admin", "safety_officer", "fleet_manager",
+    "transport_officer", "district_officer", "depot_manager", "gov_admin",
+}
+
+OPS_AND_GOV_ROLES: Set[str] = {
+    "field_crew", "dispatcher", "commander", "admin",
+    "transport_officer", "district_officer", "depot_manager", "gov_admin",
+    "company_admin", "safety_officer", "fleet_manager",
+}
+
 # Event-level RBAC matrix: which roles are allowed to receive each event stream
 EVENT_ROLE_MATRIX: Dict[str, Set[str]] = {
-    "system.connected": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "system.pong": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "mode.changed": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "incident.created": {"field_crew", "dispatcher", "commander", "admin"},
-    "incident.claimed": {"dispatcher", "commander", "admin"},
-    "incident.released": {"dispatcher", "commander", "admin"},
-    "incident.priority_updated": {"field_crew", "dispatcher", "commander", "admin"},
-    "incident.resolved": {"field_crew", "dispatcher", "commander", "admin"},
-    "citizen.report": {"dispatcher", "commander", "admin"},
-    "sos.created": {"dispatcher", "commander", "admin"},
-    "road.closed": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "flood.prediction_updated": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "crew.location_updated": {"field_crew", "dispatcher", "commander", "admin"},
-    "dispatch.assigned": {"field_crew", "dispatcher", "commander", "admin"},
+    "system.connected": ALL_13_ROLES,
+    "system.pong": ALL_13_ROLES,
+    "mode.changed": ALL_13_ROLES,
+    "incident.created": OPS_AND_GOV_ROLES,
+    "incident.claimed": {"dispatcher", "commander", "admin", "gov_admin", "district_officer"},
+    "incident.released": {"dispatcher", "commander", "admin", "gov_admin", "district_officer"},
+    "incident.priority_updated": OPS_AND_GOV_ROLES,
+    "incident.resolved": ALL_13_ROLES,
+    "citizen.report": {"dispatcher", "commander", "admin", "field_crew", "district_officer"},
+    "sos.created": {"dispatcher", "commander", "admin", "field_crew"},
+    "road.closed": ALL_13_ROLES,
+    "flood.prediction_updated": ALL_13_ROLES,
+    "crew.location_updated": OPS_AND_GOV_ROLES,
+    "dispatch.assigned": {"field_crew", "dispatcher", "commander", "admin", "district_officer", "gov_admin"},
     "dispatch.reoptimized": {"field_crew", "dispatcher", "commander", "admin"},
     "dispatch.proposal_created": {"dispatcher", "commander", "admin"},
     "dispatch.proposal_decided": {"field_crew", "dispatcher", "commander", "admin"},
-    "route.reliability_changed": {"field_crew", "dispatcher", "commander", "admin"},
-    "route.recalculation_alert": {"field_crew", "dispatcher", "commander", "admin"},
-    "shelter.capacity_updated": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "alert.created": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "sensor.observation": {"field_crew", "dispatcher", "commander", "admin"},
-    "report.submitted": {"field_crew", "dispatcher", "commander", "admin"},
-    "report.verified": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "dispatcher.presence": {"dispatcher", "commander", "admin"},
+    "route.reliability_changed": OPS_AND_GOV_ROLES,
+    "route.recalculation_alert": OPS_AND_GOV_ROLES,
+    "shelter.capacity_updated": ALL_13_ROLES,
+    "alert.created": ALL_13_ROLES,
+    "sensor.observation": OPS_AND_GOV_ROLES,
+    "report.submitted": OPS_AND_GOV_ROLES,
+    "report.verified": ALL_13_ROLES,
+    "workflow.transitioned": ALL_13_ROLES,
+    "notification.created": ALL_13_ROLES,
+    "id_verification.updated": {"admin", "gov_admin", "company_admin"},
+    "dispatcher.presence": {"dispatcher", "commander", "admin", "gov_admin"},
 }
 
 

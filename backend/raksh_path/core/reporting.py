@@ -184,6 +184,14 @@ def submit_field_report(
     saved = save_field_report(report)
     saved["verification_checks"] = checks
 
+    # Initialize interconnected 13-role workflow, auto-assignment & notification
+    try:
+        from raksh_path.core.workflow_engine import initialize_report_workflow
+        wf_meta = initialize_report_workflow(saved, track=report_type if report_type in ("fleet", "bus") else "standard")
+        saved.update(wf_meta)
+    except Exception as exc:
+        logger.warning("Workflow init skipped for %s: %s", saved["id"], exc)
+
     linked_incident = None
     if create_linked_incident and lat is not None and lon is not None:
         inc_id = f"INC-REP-{saved['id'].split('-')[-1]}"
