@@ -401,17 +401,17 @@ export default function MapView({
       const heading = userGpsMeta?.heading;
       const hasHeading = Number.isFinite(Number(heading)) && heading != null;
       const isWeak = Boolean(userGpsMeta?.quality?.isWeak);
-      el.className = `relative flex items-center justify-center w-10 h-10 rounded-full ${
-        isWeak ? 'bg-amber-500 ring-amber-400/50' : 'bg-cyan-500 ring-cyan-400/50'
-      } border-2 border-white shadow-2xl ring-4 cursor-pointer`;
+      el.className = 'cursor-pointer';
       const icon = vehicleProfile?.is_amphibious ? '🚤' : '🧭';
-      el.innerHTML = `${
+      el.innerHTML = `<div class="relative flex items-center justify-center w-10 h-10 rounded-full ${
+        isWeak ? 'bg-amber-500 ring-amber-400/50' : 'bg-cyan-500 ring-cyan-400/50'
+      } border-2 border-white shadow-2xl ring-4">${
         hasHeading
           ? `<div style="position:absolute;top:-7px;left:50%;transform:translateX(-50%) rotate(${Math.round(
               Number(heading)
             )}deg);transform-origin:50% 27px;width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:8px solid #0284C7;"></div>`
           : ''
-      }<span style="font-size: 16px;">${icon}</span>`;
+      }<span style="font-size: 16px;">${icon}</span></div>`;
 
       const beaconMarker = new maplibregl.Marker({ element: el })
         .setLngLat(vehicleLivePos)
@@ -538,14 +538,15 @@ export default function MapView({
       };
       const meta = colorMap[riskCat] || colorMap.GREY;
 
-      el.className = `relative flex items-center justify-center w-7 h-7 rounded-full text-white font-bold cursor-pointer transition-transform border border-white shadow ${
-        isSelected ? 'scale-125 ring-4 ring-cyan-400' : 'hover:scale-110'
-      }`;
-      el.style.backgroundColor = meta.bg;
+      el.className = 'cursor-pointer';
       el.title = `${meta.label}: ${inc.title || inc.incident_type || 'Hazard'}`;
       el.innerHTML = `
-        <span style="font-size: 11px; line-height:1;">${meta.sym}</span>
-        ${riskCat === 'RED' ? '<div class="absolute inset-0 rounded-full animate-ping opacity-75" style="background-color:#DC2626;"></div>' : ''}
+        <div class="relative flex items-center justify-center w-7 h-7 rounded-full text-white font-bold transition-transform border border-white shadow ${
+          isSelected ? 'scale-125 ring-4 ring-cyan-400' : 'hover:scale-110'
+        }" style="background-color:${meta.bg};">
+          <span style="font-size: 11px; line-height:1;">${meta.sym}</span>
+          ${riskCat === 'RED' ? '<div class="absolute inset-0 rounded-full animate-ping opacity-75" style="background-color:#DC2626;"></div>' : ''}
+        </div>
       `;
 
       const srcName = inc.is_demo

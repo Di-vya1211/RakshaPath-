@@ -128,17 +128,33 @@ export default function RouteOutputView({
     const timer = setInterval(()=>{if (!document.hidden) refresh();},120000);
     return ()=>{active=false;clearInterval(timer);stopVoiceAlert();};
   },[key,regionIds,planned]);
-  const matched=useMemo(()=>{
-    const selectedPath=showAlternativeFocus && routeData?.shortest_naive
-      ? {...routeData,safe_corridor:routeData.shortest_naive} : routeData;
-    return matchJourney(feed?.key===key?feed.groups:[],selectedPath,originCoords,destCoords);
-  },[feed,key,routeData,originCoords,destCoords,showAlternativeFocus]);
-  const activeAlerts=matched.alerts;
-  const cityIncidents=matched.incidents.slice(0,3);
-  const firstAlert=activeAlerts[0];
-  const voiceText=firstAlert && (lang==='hi'
-    ? firstAlert.affected_corridor+' के पास संभावित खतरा है। जानकारी की पुष्टि करें।'
-    : 'Possible hazard near '+firstAlert.affected_corridor+'. Check the latest conditions.');
+  // Build ranked candidate routes (primary + all alternatives) from feed incidents before matching
+  const feedIncidents = useMemo(() => {
+    if (feed?.key !== key || !Array.isArray(feed.groups)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const g of feed.groups) {
+      for (const r of g?.reports || []) {
+        if (
+          !r ||
+          r.is_synthetic ||
+          r.is_demo ||
+          /simulation|synthetic|demo/i.test([r.data_origin, r.mode_badge, r.source].join(' ')) ||
+          r.resolved_at ||
+          ['resolved', 'closed', 'dismissed', 'cancelled'].includes(r.status) ||
+          ['rejected', 'duplicate'].includes(r.verification_status) ||
+          (r.expires_at && !(Date.parse(r.expires_at) > Date.now()))
+        ) {
+          continue;
+        }
+        const id = r.id || `${r.lat}:${r.lon}:${r.title || ''}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        out.push(r);
+      }
+    }
+    return out;
+  }, [feed, key]);
 
   // Reset selected route when a brand-new route response arrives
   useEffect(() => {
@@ -162,10 +178,24 @@ export default function RouteOutputView({
         list.push({ label: a.label || `Alternative ${idx + 1}`, ...a });
       }
     });
-    return scoreAndRankAlternatives(list, matched.incidents || []);
-  }, [routeData, matched.incidents]);
+    return scoreAndRankAlternatives(list, feedIncidents);
+  }, [routeData, feedIncidents]);
 
   const activeCandidate = routeCandidates[selectedRouteIdx] || routeCandidates[0] || routeData?.safe_corridor || null;
+  const matched = useMemo(() => {
+    const activePath = activeCandidate && routeData
+      ? { ...routeData, safe_corridor: activeCandidate }
+      : routeData;
+    const selectedPath = showAlternativeFocus && activePath?.shortest_naive
+      ? { ...activePath, safe_corridor: activePath.shortest_naive } : activePath;
+    return matchJourney(feed?.key === key ? feed.groups : [], selectedPath, originCoords, destCoords);
+  }, [feed, key, routeData, activeCandidate, originCoords, destCoords, showAlternativeFocus]);
+  const activeAlerts = matched.alerts;
+  const cityIncidents = matched.incidents.slice(0, 3);
+  const firstAlert = activeAlerts[0];
+  const voiceText = firstAlert && (lang === 'hi'
+    ? firstAlert.affected_corridor + ' के पास संभावित खतरा है। जानकारी की पुष्टि करें।'
+    : 'Possible hazard near ' + firstAlert.affected_corridor + '. Check the latest conditions.');
   const effectiveRouteData = useMemo(() => {
     if (!routeData || !activeCandidate) return routeData;
     const otherAlt = routeCandidates.find((_, idx) => idx !== selectedRouteIdx) || null;
@@ -312,8 +342,8 @@ export default function RouteOutputView({
   // Deduplicated voice alert on new route-relevant alerts (alert_id + version)
   useEffect(() => {
     if (!isNavigating || voiceMuted || showAlternativeFocus) return;
-    if (!voiceText) return;
-    const alertKey = voiceText + ':' + firstAlert.version;
+    if (!voiceText || !firstAlert) return;
+    const alertKey = voiceText + ':' + (firstAlert.version ?? 1);
     if (spokenAlertKeysRef.current.has(alertKey)) return;
     spokenAlertKeysRef.current.add(alertKey);
     const res = speakVoiceAlert(voiceText, lang, voiceMuted);
@@ -418,7 +448,7 @@ export default function RouteOutputView({
           regionCenter={mapCenter}
           routeData={effectiveRouteData}
           hospitals={nearbyHospitals}
-          fleet={fleet}
+          fleet={currentUser?.role && currentUser.role !== 'citizen' ? fleet : []}
           incidents={matched.incidents}
           originCoords={originCoords}
           destCoords={destCoords}
@@ -743,10 +773,24 @@ export default function RouteOutputView({
 
             <button
               type="button"
-              disabled={!alt}
-              onClick={() => setShowAlternativeFocus(!showAlternativeFocus)}
+              disabled={routeCandidates.length < 2 && !alt}
+              onClick={() => {
+                if (routeCandidates.length > 1) {
+                  const nextIdx = (selectedRouteIdx + 1) % routeCandidates.length;
+                  setSelectedRouteIdx(nextIdx);
+                  setShowAlternativeFocus(false);
+                  setNavStepIdx(0);
+                  setRerouteNotice({
+                    reason: 'manual_switch',
+                    text: `Switched to ${routeCandidates[nextIdx]?.label || `Alternative ${nextIdx}`}.`,
+                    at: new Date().toISOString(),
+                  });
+                } else {
+                  setShowAlternativeFocus(!showAlternativeFocus);
+                }
+              }}
               className={`py-2.5 px-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1 transition disabled:opacity-45 ${
-                showAlternativeFocus
+                showAlternativeFocus || selectedRouteIdx > 0
                   ? 'bg-[#FCE9DD] border-[#F28C45] text-[#E87532]'
                   : 'bg-[#FFF9F5] border-[#F0E5DD] text-[#202124] hover:border-[#F6B17A]'
               }`}
@@ -809,14 +853,18 @@ export default function RouteOutputView({
                           ? 'bg-red-100 text-red-700'
                           : cand.demoBlockingCount > 0
                           ? 'bg-amber-100 text-amber-900'
-                          : 'bg-emerald-100 text-emerald-800'
+                          : routeData?.is_road_verified
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-900'
                       }`}
                     >
                       {isCandBlocked
                         ? 'Blocked / Closure'
                         : cand.demoBlockingCount > 0
                         ? 'DEMO Closure Hit'
-                        : 'Clear in data'}
+                        : routeData?.is_road_verified
+                        ? 'No reported closure'
+                        : 'Closures unverified'}
                     </span>
                   </div>
                   <div className="text-xs text-[#737373] mt-1 break-words leading-relaxed">
