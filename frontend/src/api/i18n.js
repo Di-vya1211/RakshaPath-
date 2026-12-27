@@ -56,6 +56,11 @@ const TRANSLATIONS = {
     voice_text_fallback: 'Showing alert as text on screen',
     heavy_vehicle_label: 'Heavy Vehicle',
     closures_unverified: 'Closures unverified',
+    rain_research_estimate: 'Research estimate for the whole day',
+    rain_estimate_unavailable: 'Estimate unavailable',
+    rain_estimate_loading: 'Loading estimate…',
+    rain_origin_label: 'GPS / Start',
+    rain_dest_label: 'Destination',
   },
   hi: {
     nav_home: 'होम',
@@ -101,6 +106,11 @@ const TRANSLATIONS = {
     voice_text_fallback: 'अलर्ट स्क्रीन पर टेक्स्ट के रूप में दिखाया जा रहा है',
     heavy_vehicle_label: 'भारी वाहन',
     closures_unverified: 'सड़क बंदी असत्यापित',
+    rain_research_estimate: 'पूरे दिन के लिए शोध अनुमान',
+    rain_estimate_unavailable: 'अनुमान उपलब्ध नहीं',
+    rain_estimate_loading: 'अनुमान लोड हो रहा है…',
+    rain_origin_label: 'GPS / प्रारंभ',
+    rain_dest_label: 'गंतव्य',
   },
   bn: {
     nav_home: 'হোম',

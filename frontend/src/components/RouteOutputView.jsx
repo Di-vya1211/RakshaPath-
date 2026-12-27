@@ -26,6 +26,7 @@ import {
   PhoneCall,
 } from 'lucide-react';
 import MapView from './MapView';
+import RainEstimateCard from './RainEstimateCard';
 import { api } from '../api/client';
 import { getDevicePosition, watchDevicePosition, classifyGpsQuality } from '../api/geolocation';
 import {
@@ -772,6 +773,12 @@ export default function RouteOutputView({
             </div>
           )}
           <TravelContext mode={travelMode} region={currentCityId} />
+          {(originCoords || destCoords) && (
+            <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <RainEstimateCard coords={originCoords} label={t(lang, 'rain_origin_label')} lang={lang} compact />
+              <RainEstimateCard coords={destCoords} label={t(lang, 'rain_dest_label')} lang={lang} compact />
+            </div>
+          )}
         </div>
 
         {/* Always 3 Key Stats Cards: Distance, ETA (or Unavailable), Status (A1 & A2) */}

@@ -31,6 +31,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import MapView from './MapView';
+import RainEstimateCard from './RainEstimateCard';
 import { CITY_PRESETS, NETWORK_NODES } from '../api/embeddedEngine';
 import { api } from '../api/client';
 import { formatDisplayName, haversineKm, autoDetectPriority } from '../api/reportUtils';
@@ -568,6 +569,18 @@ export default function HomeInputView({
                   : selectedOriginNode?.name || 'Not selected — tap Use My GPS or search above'}
               </span>
             </div>
+
+            <RainEstimateCard
+              coords={
+                usingLiveGps && userGpsCoords
+                  ? userGpsCoords
+                  : selectedOriginNode
+                  ? [selectedOriginNode.lon, selectedOriginNode.lat]
+                  : null
+              }
+              label={t(lang, 'rain_origin_label')}
+              lang={lang}
+            />
           </div>
 
           <div className="border-t border-[#F0E5DD]" />
@@ -663,6 +676,12 @@ export default function HomeInputView({
                 {customDestLabel || selectedDestNode?.name || 'Choose destination'}
               </span>
             </div>
+
+            <RainEstimateCard
+              coords={customDestCoords || (selectedDestNode ? [selectedDestNode.lon, selectedDestNode.lat] : null)}
+              label={t(lang, 'rain_dest_label')}
+              lang={lang}
+            />
           </div>
         </div>
 
