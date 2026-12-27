@@ -93,6 +93,7 @@ export default function HomeInputView({
   destNodeId,
   onSelectDest,
   userGpsCoords,
+  userGpsMeta = null,
   gpsBanner,
   onGeolocate,
   disasterType,
@@ -683,6 +684,7 @@ export default function HomeInputView({
             <MapView
               regionCenter={(usingLiveGps && userGpsCoords) || mapCenter}
               userGpsCoords={userGpsCoords}
+              userGpsMeta={userGpsMeta}
               originCoords={usingLiveGps && userGpsCoords ? userGpsCoords : selectedOriginNode ? [selectedOriginNode.lon, selectedOriginNode.lat] : null}
               destCoords={customDestCoords || (selectedDestNode ? [selectedDestNode.lon, selectedDestNode.lat] : null)}
               originName={usingLiveGps && userGpsCoords ? 'My Live GPS' : selectedOriginNode?.name || 'Start'}
@@ -690,6 +692,7 @@ export default function HomeInputView({
               hospitals={hospitals}
               incidents={incidents}
               fitToRegionOnly={true}
+              onRequestGps={handleUseMyGps}
             />
           </div>
           {operatingMode !== 'live' && (

@@ -13,11 +13,36 @@ import {
   Info,
   MapPin,
   Satellite,
-  Map as MapIcon
+  Map as MapIcon,
+  Crosshair
 } from 'lucide-react';
 import { getRouteLegend, getRouteState } from '../api/reportUtils';
 
 import Fallback2DMap from './Fallback2DMap';
+
+function createAccuracyCirclePolygon([lon, lat], radiusMeters = 20, steps = 40) {
+  if (!Number.isFinite(lon) || !Number.isFinite(lat) || !Number.isFinite(radiusMeters) || radiusMeters <= 0) {
+    return { type: 'FeatureCollection', features: [] };
+  }
+  const clampedR = Math.min(Math.max(radiusMeters, 5), 5000);
+  const km = clampedR / 1000;
+  const latDeg = km / 110.574;
+  const lonDeg = km / (111.32 * Math.max(0.01, Math.cos((lat * Math.PI) / 180)));
+  const coords = [];
+  for (let i = 0; i <= steps; i++) {
+    const angle = (i / steps) * Math.PI * 2;
+    coords.push([lon + Math.cos(angle) * lonDeg, lat + Math.sin(angle) * latDeg]);
+  }
+  return {
+    type: 'FeatureCollection',
+    features: [
+      {
+        type: 'Feature',
+        geometry: { type: 'Polygon', coordinates: [coords] },
+      },
+    ],
+  };
+}
 
 export function isWebGL2Supported() {
   try {
@@ -62,12 +87,16 @@ export default function MapView({
   destName = 'Destination',
   vehicleLivePos = null,
   userGpsCoords = null,
+  userGpsMeta = null,
   vehicleProfile,
   highlightAlternative = false,
   fitToRegionOnly = false,
+  hasBottomBanner = false,
+  onRequestGps = null,
 }) {
   const mapContainer = useRef(null);
   const map = useRef(null);
+  const lastRegionRef = useRef(regionCenter);
   const markersRef = useRef({ hospitals: [], fleet: [], incidents: [], endpoints: [], vehicleBeacon: null });
   const [activePopupInfo, setActivePopupInfo] = useState(null);
   const [mapStyleMode, setMapStyleMode] = useState('street'); // 'street' | 'satellite'
@@ -192,6 +221,32 @@ export default function MapView({
           'line-opacity': 0.98,
         },
       });
+
+      // 3. Live GPS accuracy circle
+      map.current.addSource('gps-accuracy', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.current.addLayer({
+        id: 'gps-accuracy-fill',
+        type: 'fill',
+        source: 'gps-accuracy',
+        paint: {
+          'fill-color': '#0284C7',
+          'fill-opacity': 0.14,
+        },
+      });
+      map.current.addLayer({
+        id: 'gps-accuracy-outline',
+        type: 'line',
+        source: 'gps-accuracy',
+        paint: {
+          'line-color': '#0284C7',
+          'line-width': 1.5,
+          'line-opacity': 0.55,
+          'line-dasharray': [2, 2],
+        },
+      });
     });
     } catch (err) {
       setMapError(err?.message || 'Unable to initialize interactive map.');
@@ -222,16 +277,22 @@ export default function MapView({
     }
   }, [mapStyleMode, highlightAlternative]);
 
-  // 3. Pan/FlyTo when regionCenter changes
+  // 3. Pan/FlyTo when regionCenter changes significantly (avoid snap-zooming on tiny GPS drift)
   useEffect(() => {
-    if (!map.current) return;
+    if (!map.current || !Array.isArray(regionCenter) || regionCenter.length < 2) return;
+    const prev = lastRegionRef.current;
+    const movedDeg = prev ? Math.hypot(regionCenter[0] - prev[0], regionCenter[1] - prev[1]) : Infinity;
+    lastRegionRef.current = regionCenter;
+    const hasActiveRoute = Boolean(routeData?.safe_corridor?.coordinates?.length > 1);
+    if (hasActiveRoute && !fitToRegionOnly && movedDeg < 0.05) return;
+    if (movedDeg < 0.001) return;
     map.current.flyTo({
       center: regionCenter,
-      zoom: 12.5,
+      zoom: fitToRegionOnly ? 12.2 : 12.5,
       essential: true,
-      duration: 1200
+      duration: 900,
     });
-  }, [regionCenter]);
+  }, [regionCenter, fitToRegionOnly, routeData?.safe_corridor?.coordinates?.length]);
 
   // 4. Update Routes (Safe Corridor & Naive Path)
   useEffect(() => {
@@ -242,9 +303,18 @@ export default function MapView({
     const isOutOfCoverage =
       Number(routeData?.straight_line_km || 0) > 50 ||
       Boolean(routeData?.out_of_coverage);
+    const isRouteBlocked = routeData?.safe_corridor?.is_fully_passable === false;
     if (map.current.getLayer('safe-corridor-line')) {
-      map.current.setPaintProperty('safe-corridor-line', 'line-color', isOutOfCoverage ? '#64748b' : '#F28C45');
-      map.current.setPaintProperty('safe-corridor-line', 'line-dasharray', isOutOfCoverage ? [4, 3] : [1, 0]);
+      map.current.setPaintProperty(
+        'safe-corridor-line',
+        'line-color',
+        isRouteBlocked ? '#DC2626' : isOutOfCoverage ? '#64748b' : '#F28C45'
+      );
+      map.current.setPaintProperty(
+        'safe-corridor-line',
+        'line-dasharray',
+        isOutOfCoverage || isRouteBlocked ? [4, 3] : [1, 0]
+      );
     }
 
     if (safeSrc && routeData?.safe_corridor?.coordinates) {
@@ -301,7 +371,21 @@ export default function MapView({
         console.error('FitBounds error:', e);
       }
     }
-  }, [routeData, originCoords, destCoords]);
+  }, [routeData, originCoords, destCoords, fitToRegionOnly, regionCenter]);
+
+  // 4b. Update GPS accuracy circle layer
+  useEffect(() => {
+    if (!map.current) return;
+    const accSrc = map.current.getSource('gps-accuracy');
+    if (!accSrc) return;
+    const gpsPoint = vehicleLivePos || userGpsCoords;
+    const accM = userGpsMeta?.accuracy_m;
+    if (gpsPoint && accM != null && Number.isFinite(Number(accM)) && Number(accM) > 5) {
+      accSrc.setData(createAccuracyCirclePolygon(gpsPoint, Number(accM)));
+    } else {
+      accSrc.setData({ type: 'FeatureCollection', features: [] });
+    }
+  }, [vehicleLivePos, userGpsCoords, userGpsMeta?.accuracy_m]);
 
   // 5. Update Live Vehicle GPS Beacon Marker
   useEffect(() => {
@@ -314,10 +398,20 @@ export default function MapView({
 
     if (vehicleLivePos) {
       const el = document.createElement('div');
-      el.className =
-        'flex items-center justify-center w-9 h-9 rounded-full bg-cyan-500 border-2 border-white shadow-2xl shadow-cyan-400 ring-4 ring-cyan-400/50 transform animate-pulse cursor-pointer';
-      const icon = vehicleProfile?.is_amphibious ? '🚤' : '🚑';
-      el.innerHTML = `<span style="font-size: 16px;">${icon}</span>`;
+      const heading = userGpsMeta?.heading;
+      const hasHeading = Number.isFinite(Number(heading)) && heading != null;
+      const isWeak = Boolean(userGpsMeta?.quality?.isWeak);
+      el.className = `relative flex items-center justify-center w-10 h-10 rounded-full ${
+        isWeak ? 'bg-amber-500 ring-amber-400/50' : 'bg-cyan-500 ring-cyan-400/50'
+      } border-2 border-white shadow-2xl ring-4 cursor-pointer`;
+      const icon = vehicleProfile?.is_amphibious ? '🚤' : '🧭';
+      el.innerHTML = `${
+        hasHeading
+          ? `<div style="position:absolute;top:-7px;left:50%;transform:translateX(-50%) rotate(${Math.round(
+              Number(heading)
+            )}deg);transform-origin:50% 27px;width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:8px solid #0284C7;"></div>`
+          : ''
+      }<span style="font-size: 16px;">${icon}</span>`;
 
       const beaconMarker = new maplibregl.Marker({ element: el })
         .setLngLat(vehicleLivePos)
@@ -325,7 +419,7 @@ export default function MapView({
 
       markersRef.current.vehicleBeacon = beaconMarker;
     }
-  }, [vehicleLivePos, vehicleProfile]);
+  }, [vehicleLivePos, vehicleProfile, userGpsMeta?.heading, userGpsMeta?.quality?.isWeak]);
 
   // 6. Update Static Markers (Hospitals, Fleet, Incidents, Endpoints)
   useEffect(() => {
@@ -454,14 +548,20 @@ export default function MapView({
         ${riskCat === 'RED' ? '<div class="absolute inset-0 rounded-full animate-ping opacity-75" style="background-color:#DC2626;"></div>' : ''}
       `;
 
-      const srcName = inc.source_name || inc.source_id || (inc.is_synthetic ? 'Simulation' : 'Citizen / Field Report');
-      const verStatus = inc.verification_status || inc.status || 'Reported';
+      const srcName = inc.is_demo
+        ? 'DEMO DATA (not live)'
+        : inc.source_name || inc.source_id || (inc.is_synthetic ? 'Simulation' : 'Citizen / Field Report');
+      const isClosedRoad =
+        inc.hazard_type === 'road_closed' ||
+        inc.is_blocked ||
+        String(inc.title || '').toLowerCase().includes('closed');
+      const verStatus = inc.is_demo ? 'DEMO' : inc.verification_status || inc.status || 'Reported';
       const obsTime = inc.observed_at || inc.created_at ? new Date(inc.observed_at || inc.created_at).toLocaleString() : 'Unknown';
       const popup = new maplibregl.Popup({ offset: 12, closeButton: false }).setHTML(`
         <div style="background:#0f172a; color:#f8fafc; padding:10px 12px; border-radius:10px; border:1px solid #1e293b; font-size:11px; min-width:210px; max-width:260px;">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
-            <span style="font-weight:800; color:${meta.bg};">${meta.sym} ${riskCat}</span>
-            <span style="font-size:10px; background:#1e293b; padding:2px 6px; border-radius:99px; color:#cbd5e1;">${verStatus}</span>
+            <span style="font-weight:800; color:${meta.bg};">${meta.sym} ${isClosedRoad ? 'ROAD CLOSED' : riskCat}</span>
+            <span style="font-size:10px; background:${inc.is_demo ? '#78350f' : '#1e293b'}; padding:2px 6px; border-radius:99px; color:${inc.is_demo ? '#fde68a' : '#cbd5e1'};">${verStatus}</span>
           </div>
           <div style="font-weight:700; color:#f8fafc; margin-top:4px; font-size:12px;">${inc.title || inc.incident_type || 'Hazard'}</div>
           <div style="font-size:10px; color:#94a3b8; margin-top:2px;">Road: ${inc.affected_road || 'Local corridor'} • (${Number(inc.lat).toFixed(4)}, ${Number(inc.lon).toFixed(4)})</div>
@@ -524,7 +624,16 @@ export default function MapView({
         .addTo(map.current);
       markersRef.current.endpoints.push(gpsMarker);
     }
-  }, [hospitals, fleet, incidents, selectedIncident, originCoords, destCoords, userGpsCoords]);
+  }, [hospitals, fleet, incidents, selectedIncident, originCoords, destCoords, userGpsCoords, riskFilter, onSelectIncident]);
+
+  const handleRecenterGps = () => {
+    const target = vehicleLivePos || userGpsCoords;
+    if (target && map.current) {
+      map.current.flyTo({ center: target, zoom: 15, essential: true, duration: 700 });
+    } else if (onRequestGps) {
+      onRequestGps();
+    }
+  };
 
   // Fullscreen toggle
   const toggleFullscreen = () => {
@@ -559,6 +668,8 @@ export default function MapView({
         originName={originName}
         destName={destName}
         userGpsCoords={userGpsCoords}
+        userGpsMeta={userGpsMeta}
+        vehicleId={vehicleProfile?.id || 'car'}
         mapError={mapError}
         onRetry={handleRetryMap}
       />
@@ -578,6 +689,8 @@ export default function MapView({
           originName={originName}
           destName={destName}
           userGpsCoords={userGpsCoords}
+          userGpsMeta={userGpsMeta}
+          vehicleId={vehicleProfile?.id || 'car'}
           mapError={errMsg}
           onRetry={() => {
             resetBoundary();
@@ -633,12 +746,47 @@ export default function MapView({
         {/* Fullscreen Button */}
         <button
           onClick={toggleFullscreen}
-          className="p-2 bg-white/95 backdrop-blur-md border border-[#F0E5DD] hover:bg-[#FFF9F5] rounded-xl text-[#202124] shadow-md transition"
+          className="min-w-[40px] min-h-[40px] flex items-center justify-center p-2 bg-white/95 backdrop-blur-md border border-[#F0E5DD] hover:bg-[#FFF9F5] rounded-xl text-[#202124] shadow-md transition"
           title={isFullscreen ? 'Exit Fullscreen' : 'View Fullscreen Map'}
+          aria-label={isFullscreen ? 'Exit Fullscreen' : 'View Fullscreen Map'}
         >
           {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
         </button>
       </div>
+
+      {/* Bottom-Right GPS Signal Badge & Re-center Button (44px mobile touch target) */}
+      {(userGpsCoords || vehicleLivePos || onRequestGps) && (
+        <div
+          className={`absolute ${
+            hasBottomBanner ? 'bottom-28 sm:bottom-24' : 'bottom-16 sm:bottom-24'
+          } right-3 z-10 flex flex-col items-end gap-1.5 select-none`}
+        >
+          {userGpsMeta?.quality?.label && (
+            <div
+              className={`px-2.5 py-1 rounded-full border text-[10px] font-bold shadow-sm backdrop-blur-md ${
+                userGpsMeta.quality.level === 'good'
+                  ? 'bg-emerald-50/95 text-emerald-800 border-emerald-200'
+                  : userGpsMeta.quality.level === 'fair'
+                  ? 'bg-sky-50/95 text-sky-800 border-sky-200'
+                  : userGpsMeta.quality.level === 'denied'
+                  ? 'bg-red-50/95 text-red-800 border-red-200'
+                  : 'bg-amber-50/95 text-amber-900 border-amber-200'
+              }`}
+            >
+              {userGpsMeta.quality.label}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={handleRecenterGps}
+            className="w-11 h-11 rounded-full bg-white/95 hover:bg-[#FCE9DD] border border-[#F0E5DD] text-[#0369A1] shadow-lg flex items-center justify-center transition active:scale-95"
+            title={userGpsCoords || vehicleLivePos ? 'Re-center on my GPS' : 'Enable GPS'}
+            aria-label={userGpsCoords || vehicleLivePos ? 'Re-center on my GPS' : 'Enable GPS'}
+          >
+            <Crosshair className="w-5 h-5" />
+          </button>
+        </div>
+      )}
 
       {/* Compact Clean 5-Colour Risk Map Legend (Accessible on Desktop & Mobile) */}
       {(() => {
@@ -648,11 +796,15 @@ export default function MapView({
             <button
               type="button"
               onClick={() => setShowMobileLegend((v) => !v)}
-              className="sm:hidden absolute bottom-3 left-3 z-10 px-2.5 py-1.5 rounded-xl bg-white/95 border border-[#F0E5DD] shadow text-[10px] font-bold text-[#202124]"
+              className={`sm:hidden absolute ${
+                hasBottomBanner ? 'bottom-28' : 'bottom-3'
+              } left-3 z-10 min-h-[36px] px-3 py-1.5 rounded-xl bg-white/95 border border-[#F0E5DD] shadow text-[10px] font-bold text-[#202124]`}
             >
               {showMobileLegend ? 'Hide Risk Legend' : 'Risk Legend'}
             </button>
-            <div className={`${showMobileLegend ? 'block' : 'hidden'} sm:block absolute bottom-12 sm:bottom-4 left-3 sm:left-4 z-10 bg-white/95 backdrop-blur-md border border-[#F0E5DD] rounded-2xl p-3 shadow-md text-[#202124] text-xs select-none max-w-[270px]`}>
+            <div className={`${showMobileLegend ? 'block' : 'hidden'} sm:block absolute ${
+              hasBottomBanner ? 'bottom-40 sm:bottom-4' : 'bottom-14 sm:bottom-4'
+            } left-3 sm:left-4 z-10 bg-white/95 backdrop-blur-md border border-[#F0E5DD] rounded-2xl p-3 shadow-md text-[#202124] text-xs select-none max-w-[270px]`}>
               <div className="space-y-1.5">
                 <div className="flex items-center gap-2">
                   <span

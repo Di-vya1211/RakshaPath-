@@ -29,7 +29,7 @@ import CompanyDashboardView from './components/CompanyDashboardView';
 import { ShieldAlert, ArrowLeft } from 'lucide-react';
 import { api } from './api/client';
 import { realtimeClient } from './api/realtimeClient';
-import { getDevicePosition, watchDevicePosition } from './api/geolocation';
+import { getDevicePosition, watchDevicePosition, classifyGpsQuality, subscribeGeolocationPermission } from './api/geolocation';
 import { CITY_PRESETS, NETWORK_NODES, VEHICLE_PROFILES } from './api/embeddedEngine';
 import { deriveUnitVehicleProfile, detectCityPreset, formatDisplayName, selectAlerts } from './api/reportUtils';
 
@@ -224,8 +224,21 @@ export default function App() {
   const [isReportOpen, setIsReportOpen] = useState(false);
   const [vehicleLivePos, setVehicleLivePos] = useState(null);
   const [userGpsCoords, setUserGpsCoords] = useState(null);
+  const [userGpsMeta, setUserGpsMeta] = useState(null);
   const [gpsBanner, setGpsBanner] = useState(null);
   const [selectedIncident, setSelectedIncident] = useState(null);
+
+  useEffect(() => {
+    return subscribeGeolocationPermission((permState) => {
+      if (permState === 'denied') {
+        setUserGpsMeta((prev) => ({
+          ...(prev || {}),
+          state: 'denied',
+          quality: classifyGpsQuality({ state: 'denied' }),
+        }));
+      }
+    });
+  }, []);
 
   const statesList = useMemo(() => {
     return Array.from(new Set(Object.values(NETWORK_NODES).map((n) => n.state)));
@@ -330,8 +343,24 @@ export default function App() {
     setGpsBanner({ ok: true, text: 'Acquiring live device GPS location...' });
     try {
       const { pos, mode } = await getDevicePosition();
-      const { latitude, longitude, accuracy } = pos.coords;
+      const { latitude, longitude, accuracy, heading, speed } = pos.coords;
+      const quality = classifyGpsQuality({
+        accuracy_m: accuracy,
+        timestamp: pos.timestamp || Date.now(),
+        mode,
+        state: 'locked',
+      });
       setUserGpsCoords([longitude, latitude]);
+      setUserGpsMeta({
+        accuracy_m: accuracy != null ? Math.round(accuracy) : null,
+        heading: heading != null && Number.isFinite(heading) ? heading : null,
+        speed_mps: speed != null && Number.isFinite(speed) ? speed : null,
+        mode,
+        state: 'locked',
+        updated_at: new Date(pos.timestamp || Date.now()).toISOString(),
+        error: null,
+        quality,
+      });
       setMapCenter([longitude, latitude]);
 
       let nearest = null;
@@ -355,17 +384,29 @@ export default function App() {
         syncRegionFromStart({ lat: latitude, lon: longitude });
       }
       setGpsBanner({
-        ok: true,
-        text: `GPS Locked (${mode === 'network_fallback' ? 'Wi-Fi/Network' : 'High Accuracy'}): ${latitude.toFixed(5)}, ${longitude.toFixed(5)}${accuracy ? ` (±${Math.round(accuracy)}m)` : ''}`,
+        ok: !quality.isWeak,
+        text: `GPS Locked (${mode === 'network_fallback' ? 'Wi-Fi/Network' : quality.level === 'weak' ? 'Weak Signal' : 'High Accuracy'}): ${latitude.toFixed(5)}, ${longitude.toFixed(5)}${accuracy ? ` (±${Math.round(accuracy)}m)` : ''}${quality.isWeak ? ' — signal is weak, move outdoors for better accuracy.' : ''}`,
       });
-      setTimeout(() => setGpsBanner(null), 6000);
+      setTimeout(() => setGpsBanner(null), 6500);
       return true;
     } catch (err) {
+      const quality = classifyGpsQuality({ state: err.state || 'unavailable' });
+      setUserGpsMeta({
+        accuracy_m: null,
+        heading: null,
+        speed_mps: null,
+        mode: null,
+        state: err.state || 'unavailable',
+        updated_at: new Date().toISOString(),
+        error: err.message || 'Could not determine your GPS location.',
+        recovery: err.recovery || null,
+        quality,
+      });
       setGpsBanner({
         ok: false,
-        text: err.message || 'Could not determine your GPS location. Check browser/OS Location permissions.',
+        text: `${err.message || 'Could not determine your GPS location.'}${err.recovery ? ` ${err.recovery}` : ''}`,
       });
-      setTimeout(() => setGpsBanner(null), 7000);
+      setTimeout(() => setGpsBanner(null), 9000);
     }
   };
 
@@ -801,6 +842,7 @@ export default function App() {
           destNodeId={destNodeId}
           onSelectDest={setDestNodeId}
           userGpsCoords={userGpsCoords}
+          userGpsMeta={userGpsMeta}
           gpsBanner={gpsBanner}
           onGeolocate={handleGeolocate}
           disasterType={disasterType}
@@ -859,6 +901,9 @@ export default function App() {
           originName={originName}
           destName={destName}
           userGpsCoords={userGpsCoords}
+          userGpsMeta={userGpsMeta}
+          operatingMode={operatingMode}
+          onGeolocate={handleGeolocate}
           vehicleType={effectiveVehicleType}
           priority={priority}
           onRecalculate={() => recalculateRoute()}
