@@ -47,59 +47,33 @@ def evaluate_report_checks(
     lat: Optional[float],
     lon: Optional[float],
     created_ts: str,
+    *,
+    data_origin: str = "live",
+    report_type: str = "",
+    client_report_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    Runs practical, non-destructive verification checks:
-    - Location consistency against region center
-    - Duplicate report detection & independent community confirmation count
-    - Timestamp sanity check
-    Never auto-rejects genuine reports based solely on heuristics or AI.
-    """
+    """Advisory only. Nearby accounts cannot replace field verification."""
+    from raksh_path.core.report_review import review
     from raksh_path.regions import region_manager
 
-    checks: Dict[str, Any] = {
-        "location_consistent": True,
-        "timestamp_valid": True,
-        "is_potential_duplicate": False,
-        "nearby_confirmations": 0,
-        "recommended_stage": "submitted",
-    }
-
-    if lat is not None and lon is not None:
-        try:
-            reg = region_manager.get_region(region_id)
-            center = reg.get("center")
-            if isinstance(center, dict) and center.get("lat") is not None and center.get("lon") is not None:
-                dist_km = haversine_distance_m(float(lat), float(lon), float(center["lat"]), float(center["lon"])) / 1000.0
-                checks["location_consistent"] = dist_km <= 100.0
-        except Exception:
-            pass
-
+    center = None
     try:
-        ts_dt = datetime.fromisoformat(str(created_ts).replace("Z", "+00:00"))
-        if ts_dt.tzinfo is None:
-            ts_dt = ts_dt.replace(tzinfo=timezone.utc)
-        delta_sec = (datetime.now(timezone.utc) - ts_dt).total_seconds()
-        checks["timestamp_valid"] = -600 <= delta_sec <= 86400
+        center = region_manager.get_region(region_id).get("center")
     except Exception:
-        checks["timestamp_valid"] = True
-
-    if lat is not None and lon is not None:
-        recent = get_field_reports(region_id=region_id, limit=50)
-        confirmers = set()
-        for r in recent:
-            if r.get("hazard_type") != hazard_type or r.get("lat") is None or r.get("lon") is None:
-                continue
-            d_m = haversine_distance_m(float(lat), float(lon), float(r["lat"]), float(r["lon"]))
-            if d_m <= 250.0:
-                if r.get("reporter_id") == reporter_id:
-                    checks["is_potential_duplicate"] = True
-                elif r.get("reporter_id"):
-                    confirmers.add(r.get("reporter_id"))
-        checks["nearby_confirmations"] = len(confirmers)
-        if checks["nearby_confirmations"] >= 2:
-            checks["recommended_stage"] = "community_confirmed"
-
+        logger.debug("Region center unavailable for review")
+    current = dict(region_id=region_id, reporter_id=reporter_id, hazard_type=hazard_type,
+                   lat=lat, lon=lon, created_at=created_ts, data_origin=data_origin,
+                   report_type=report_type, client_report_id=client_report_id)
+    try:
+        recent = get_field_reports(region_id=region_id, limit=50) if region_id else []
+    except Exception:
+        logger.warning("Report history unavailable for review")
+        recent = None
+    checks = review(current, recent or [], center=center)
+    if recent is None:
+        checks["review_flags"].append("history_unavailable")
+    elif len(recent) == 50:
+        checks["review_flags"].append("limited_history")
     return checks
 
 
@@ -156,6 +130,7 @@ def submit_field_report(
         lat=lat,
         lon=lon,
         created_ts=created_ts,
+        data_origin=data_origin, report_type=report_type, client_report_id=client_report_id,
     )
     report = {
         "id": f"FREP-{uuid.uuid4().hex[:8].upper()}",
