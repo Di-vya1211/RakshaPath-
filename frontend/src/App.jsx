@@ -906,7 +906,13 @@ export default function App() {
           onGeolocate={handleGeolocate}
           vehicleType={effectiveVehicleType}
           priority={priority}
-          onRecalculate={() => recalculateRoute()}
+          onRecalculate={(override = null) =>
+            recalculateRoute(
+              override && customRouteEndpoints
+                ? { ...customRouteEndpoints, ...override }
+                : override || undefined
+            )
+          }
           onBackToHome={() => handleSelectView('home')}
           onOpenReport={() => setIsReportOpen(true)}
           activeTrip={activeTrip}

@@ -27,7 +27,15 @@ import {
 } from 'lucide-react';
 import MapView from './MapView';
 import { api } from '../api/client';
-import { getDevicePosition, watchDevicePosition } from '../api/geolocation';
+import { getDevicePosition, watchDevicePosition, classifyGpsQuality } from '../api/geolocation';
+import {
+  computeCurrentStepIndex,
+  computeOffRouteStatus,
+  matchClosuresToRoute,
+  scoreAndRankAlternatives,
+  shouldAutoReroute,
+  isAllRoutesClosed,
+} from '../api/navigationUtils';
 import { checkVoiceAvailability, speakVoiceAlert, stopVoiceAlert } from '../api/voiceAlerts';
 import { VEHICLE_PROFILES } from '../api/embeddedEngine';
 import { deriveRouteStatus, filterFacilitiesNearRoute, getDisplayEta, getRouteState } from '../api/reportUtils';
@@ -49,6 +57,9 @@ export default function RouteOutputView({
   originName,
   destName,
   userGpsCoords,
+  userGpsMeta = null,
+  operatingMode = 'hybrid',
+  onGeolocate = null,
   vehicleType,
   priority = 'normal',
   onRecalculate,
@@ -64,10 +75,13 @@ export default function RouteOutputView({
 }) {
   const [showDetails, setShowDetails] = useState(false);
   const [showAlternativeFocus, setShowAlternativeFocus] = useState(false);
+  const [selectedRouteIdx, setSelectedRouteIdx] = useState(0);
   const [isNavigating, setIsNavigating] = useState(Boolean(activeTrip.active));
   const [navStepIdx, setNavStepIdx] = useState(0);
+  const [distToNextTurnM, setDistToNextTurnM] = useState(null);
   const [navPos, setNavPos] = useState(null);
-  const [gpsMeta, setGpsMeta] = useState({ accuracy_m: null, updated_at: null, error: null });
+  const [gpsMeta, setGpsMeta] = useState({ accuracy_m: null, updated_at: null, error: null, recovery: null, quality: null });
+  const [rerouteNotice, setRerouteNotice] = useState(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [feed, setFeed] = useState(null);
   const [attempt, retry] = useState(0);
@@ -78,6 +92,8 @@ export default function RouteOutputView({
   const [shareStatusMsg, setShareStatusMsg] = useState('');
   const stopWatchRef = useRef(null);
   const spokenAlertKeysRef = useRef(new Set());
+  const offRouteCountRef = useRef(0);
+  const lastRerouteAtRef = useRef(0);
 
   const isCrew = currentUser?.role === 'field_crew';
 
@@ -124,6 +140,47 @@ export default function RouteOutputView({
     ? firstAlert.affected_corridor+' के पास संभावित खतरा है। जानकारी की पुष्टि करें।'
     : 'Possible hazard near '+firstAlert.affected_corridor+'. Check the latest conditions.');
 
+  // Reset selected route when a brand-new route response arrives
+  useEffect(() => {
+    setSelectedRouteIdx(0);
+    setNavStepIdx(0);
+    setDistToNextTurnM(null);
+    offRouteCountRef.current = 0;
+  }, [routeData]);
+
+  // Build ranked candidate routes (primary + all alternatives)
+  const routeCandidates = useMemo(() => {
+    if (!routeData?.safe_corridor) return [];
+    const list = [{ label: 'Primary Route', ...routeData.safe_corridor }];
+    const alts = Array.isArray(routeData.alternatives) && routeData.alternatives.length > 0
+      ? routeData.alternatives
+      : routeData.shortest_naive
+      ? [{ label: 'Alternative Route', ...routeData.shortest_naive }]
+      : [];
+    alts.forEach((a, idx) => {
+      if (a?.coordinates?.length > 1) {
+        list.push({ label: a.label || `Alternative ${idx + 1}`, ...a });
+      }
+    });
+    return scoreAndRankAlternatives(list, matched.incidents || []);
+  }, [routeData, matched.incidents]);
+
+  const activeCandidate = routeCandidates[selectedRouteIdx] || routeCandidates[0] || routeData?.safe_corridor || null;
+  const effectiveRouteData = useMemo(() => {
+    if (!routeData || !activeCandidate) return routeData;
+    const otherAlt = routeCandidates.find((_, idx) => idx !== selectedRouteIdx) || null;
+    return {
+      ...routeData,
+      safe_corridor: activeCandidate,
+      shortest_naive: otherAlt || (selectedRouteIdx === 0 ? routeData.shortest_naive : null),
+    };
+  }, [routeData, activeCandidate, routeCandidates, selectedRouteIdx]);
+
+  const allRoutesClosed = useMemo(
+    () => isAllRoutesClosed(routeData, routeCandidates),
+    [routeData, routeCandidates]
+  );
+
   // Real HTTPS watchPosition tracking on Start Journey (no timer-driven simulated marker)
   useEffect(() => {
     if (stopWatchRef.current) {
@@ -132,25 +189,42 @@ export default function RouteOutputView({
     }
     if (!isNavigating) {
       setNavPos(null);
+      offRouteCountRef.current = 0;
       return;
     }
     const avail = checkVoiceAvailability(lang);
     setVoiceNotice(avail.available ? '' : avail.reason);
 
     stopWatchRef.current = watchDevicePosition(
-      (pos) => {
+      (pos, mode) => {
         const nextLonLat = [pos.coords.longitude, pos.coords.latitude];
+        const acc = pos.coords.accuracy != null ? Math.round(pos.coords.accuracy) : null;
+        const ts = pos.timestamp || Date.now();
+        const quality = classifyGpsQuality({
+          accuracy_m: acc,
+          timestamp: ts,
+          mode,
+          state: 'locked',
+        });
         setNavPos(nextLonLat);
         setGpsMeta({
-          accuracy_m: pos.coords.accuracy ? Math.round(pos.coords.accuracy) : null,
-          updated_at: new Date().toISOString(),
+          accuracy_m: acc,
+          heading: pos.coords.heading != null && Number.isFinite(pos.coords.heading) ? pos.coords.heading : null,
+          speed_mps: pos.coords.speed != null && Number.isFinite(pos.coords.speed) ? pos.coords.speed : null,
+          mode,
+          updated_at: new Date(ts).toISOString(),
           error: null,
+          recovery: null,
+          quality,
         });
       },
       (err) => {
+        const quality = classifyGpsQuality({ state: err?.state || 'unavailable' });
         setGpsMeta((prev) => ({
           ...prev,
           error: err?.message || 'GPS weak/unavailable — showing last known position.',
+          recovery: err?.recovery || null,
+          quality,
         }));
       }
     );
@@ -163,6 +237,78 @@ export default function RouteOutputView({
     };
   }, [isNavigating, lang, activeTrip?.shareId]);
 
+  // Live step progression + off-route detection & automatic rerouting
+  useEffect(() => {
+    if (!isNavigating || !navPos || !activeCandidate?.coordinates?.length) return;
+    if (allRoutesClosed) return;
+
+    const stepRes = computeCurrentStepIndex({
+      gpsLonLat: navPos,
+      segments: activeCandidate.segments || [],
+      routeCoords: activeCandidate.coordinates,
+      prevIdx: navStepIdx,
+    });
+    if (stepRes.stepIdx !== navStepIdx) setNavStepIdx(stepRes.stepIdx);
+    setDistToNextTurnM(stepRes.distanceToNextTurnM);
+
+    const offRes = computeOffRouteStatus({
+      gpsLonLat: navPos,
+      routeCoords: activeCandidate.coordinates,
+      accuracyM: gpsMeta.accuracy_m,
+      consecutiveCount: offRouteCountRef.current,
+    });
+    offRouteCountRef.current = offRes.consecutiveCount;
+
+    const activeClosures = matchClosuresToRoute(matched.incidents || [], activeCandidate.coordinates, 0.25, navPos);
+    const decision = shouldAutoReroute({
+      shouldTriggerOffRoute: offRes.shouldTriggerReroute,
+      blockingClosures: activeClosures,
+      lastRerouteAt: lastRerouteAtRef.current,
+      cooldownMs: 25000,
+    });
+
+    if (decision.reroute) {
+      lastRerouteAtRef.current = Date.now();
+      offRouteCountRef.current = 0;
+
+      // Prefer switching to a clear alternative route before re-querying network
+      const clearAltIdx = routeCandidates.findIndex(
+        (cand, idx) => idx !== selectedRouteIdx && cand.isEffectivelyPassable
+      );
+      if (decision.reason === 'road_closure' && clearAltIdx >= 0) {
+        setSelectedRouteIdx(clearAltIdx);
+        setShowAlternativeFocus(false);
+        setNavStepIdx(0);
+        setRerouteNotice({
+          reason: 'road_closure',
+          text: 'Road closure detected ahead. Switched automatically to a safer alternative route.',
+          at: new Date().toISOString(),
+        });
+      } else {
+        setRerouteNotice({
+          reason: decision.reason,
+          text:
+            decision.reason === 'road_closure'
+              ? 'Road closure detected on your route. Recalculating a safer route...'
+              : `Off route (${offRes.distanceM} m away). Automatically rerouting from your live GPS...`,
+          at: new Date().toISOString(),
+        });
+        onRecalculate?.({ originCoords: navPos, usingLiveGps: true });
+      }
+    }
+  }, [
+    isNavigating,
+    navPos,
+    activeCandidate,
+    allRoutesClosed,
+    gpsMeta.accuracy_m,
+    matched.incidents,
+    navStepIdx,
+    routeCandidates,
+    selectedRouteIdx,
+    onRecalculate,
+  ]);
+
   // Deduplicated voice alert on new route-relevant alerts (alert_id + version)
   useEffect(() => {
     if (!isNavigating || voiceMuted || showAlternativeFocus) return;
@@ -174,15 +320,15 @@ export default function RouteOutputView({
     if (!res.spoken && res.reason) setVoiceNotice(res.reason);
   }, [isNavigating, voiceMuted, firstAlert, voiceText, lang, showAlternativeFocus]);
 
-  const safe = routeData?.safe_corridor;
-  const alt = routeData?.shortest_naive;
+  const safe = activeCandidate || routeData?.safe_corridor;
+  const alt = effectiveRouteData?.shortest_naive;
   const segments = safe?.segments || [];
-  const routeStatus = useMemo(() => deriveRouteStatus(routeData), [routeData]);
-  const routeState = useMemo(() => getRouteState(routeData, vehicleType), [routeData, vehicleType]);
+  const routeStatus = useMemo(() => deriveRouteStatus(effectiveRouteData), [effectiveRouteData]);
+  const routeState = useMemo(() => getRouteState(effectiveRouteData, vehicleType), [effectiveRouteData, vehicleType]);
   const displayEtaMin = routeState.etaMin;
   const altEtaMin = useMemo(
-    () => (alt ? getDisplayEta({ ...routeData, safe_corridor: alt }, vehicleType) : null),
-    [alt, routeData, vehicleType]
+    () => (alt ? getDisplayEta({ ...effectiveRouteData, safe_corridor: alt }, vehicleType) : null),
+    [alt, effectiveRouteData, vehicleType]
   );
   const profile = VEHICLE_PROFILES[vehicleType] || VEHICLE_PROFILES.car;
 
@@ -241,13 +387,24 @@ export default function RouteOutputView({
           originName={originName} destName={destName} vehicleProfile={profile}/>
       </div>}
       <div className="mx-auto my-4 p-5 rounded-2xl bg-white border border-orange-100 text-center max-w-lg" role="status">
-        <h2 className="font-bold">{!pins ? 'Plan your journey' : blocked ? 'Both routes reported closed' : 'Road directions unavailable'}</h2>
+        <h2 className="font-bold text-[#202124]">{!pins ? 'Plan your journey' : blocked ? 'All routes are closed — do not proceed' : 'Road directions unavailable'}</h2>
         {pins && <p className="text-sm mt-2">{originName} → {destName}</p>}
-        <p className="my-3 text-sm">{!pins ? 'Select a starting location and destination.' : blocked ? 'Do not proceed. Check current local guidance.' :
+        <p className="my-3 text-sm">{!pins ? 'Select a starting location and destination.' : blocked ? (routeData?.message || 'All available corridors are closed or impassable. Stay in a safe area and call 112 if you need rescue.') :
           messages[routeData?.reason] || 'Only the start and destination are shown. No road route is confirmed.'}</p>
         {pins && !blocked && routeData?.straight_line_km != null && <p className="mb-3 text-xs">{routeData.straight_line_km} km straight-line distance · Not for navigation</p>}
-        <button className="raksha-btn-primary px-5 py-3 rounded-xl" onClick={onBackToHome}>{pins?'Edit journey':'Plan route'}</button>
-        {pins && <button disabled={isRefreshing} className="ml-3 underline" onClick={handleRecalc}>Retry route</button>}
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {blocked && (
+            <a
+              href="tel:112"
+              className="inline-flex items-center gap-1.5 px-5 py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-sm"
+            >
+              <PhoneCall className="w-4 h-4" />
+              <span>Call 112 Emergency</span>
+            </a>
+          )}
+          <button className="raksha-btn-primary px-5 py-3 rounded-xl" onClick={onBackToHome}>{pins?'Edit journey':'Plan route'}</button>
+          {pins && <button disabled={isRefreshing} className="px-4 py-3 underline text-sm font-semibold" onClick={handleRecalc}>Retry route</button>}
+        </div>
       </div>
     </div>;
   }
@@ -259,7 +416,7 @@ export default function RouteOutputView({
       <div className="relative w-full lg:flex-1 h-[44vh] min-h-[290px] lg:h-full">
         <MapView
           regionCenter={mapCenter}
-          routeData={routeData}
+          routeData={effectiveRouteData}
           hospitals={nearbyHospitals}
           fleet={fleet}
           incidents={matched.incidents}
@@ -269,8 +426,11 @@ export default function RouteOutputView({
           destName={destName}
           vehicleLivePos={navPos}
           userGpsCoords={userGpsCoords}
+          userGpsMeta={isNavigating ? gpsMeta : userGpsMeta}
           vehicleProfile={profile}
           highlightAlternative={showAlternativeFocus}
+          hasBottomBanner={isNavigating && segments.length > 0 && routeStatus.allowNavigation && !routeStatus.isBlocked && !allRoutesClosed}
+          onRequestGps={onGeolocate}
         />
 
         <div className="absolute top-3 left-3 right-16 z-20 flex flex-wrap items-center gap-2 pointer-events-none">
@@ -291,7 +451,7 @@ export default function RouteOutputView({
         </div>
 
         {/* Live Turn-by-Turn Banner (only when real road navigation is allowed) */}
-        {isNavigating && segments.length > 0 && routeStatus.allowNavigation && !routeStatus.isBlocked && (
+        {isNavigating && segments.length > 0 && routeStatus.allowNavigation && !routeStatus.isBlocked && !allRoutesClosed && (
           <div className="absolute bottom-4 left-3 right-3 sm:left-4 sm:right-auto sm:max-w-sm z-20 bg-white/95 backdrop-blur-md border-2 border-[#F28C45] rounded-2xl p-3.5 shadow-xl">
             <div className="flex items-center justify-between gap-2 mb-1">
               <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#E87532]">
@@ -302,10 +462,15 @@ export default function RouteOutputView({
               </span>
             </div>
             <div className="text-sm font-bold text-[#202124] break-words">
-              Follow {segments[navStepIdx]?.road_name || segments[navStepIdx]?.name || 'Road Segment'}
+              {segments[navStepIdx]?.road_name || segments[navStepIdx]?.name || 'Road Segment'}
             </div>
-            <div className="text-xs text-[#737373] mt-0.5">
-              {segments[navStepIdx]?.distance_km} km • ~{segments[navStepIdx]?.transit_time_min} min
+            <div className="text-xs text-[#737373] mt-0.5 flex items-center justify-between gap-2">
+              <span>{segments[navStepIdx]?.distance_km} km • ~{segments[navStepIdx]?.transit_time_min} min</span>
+              {distToNextTurnM != null && (
+                <span className="font-bold text-[#E87532]">
+                  {distToNextTurnM >= 1000 ? `${(distToNextTurnM / 1000).toFixed(1)} km` : `${distToNextTurnM} m`} ahead
+                </span>
+              )}
             </div>
           </div>
         )}
@@ -464,7 +629,43 @@ export default function RouteOutputView({
 
         {/* Primary & Secondary Action Buttons */}
         <div className="space-y-2.5">
-          {isNavigating || (routeStatus.allowNavigation && !routeStatus.isBlocked && !routeData?.both_routes_closed) ? (
+          {rerouteNotice && (
+            <div
+              role="status"
+              className="p-3 rounded-2xl bg-sky-50 border border-sky-300 text-sky-950 text-xs flex items-start justify-between gap-2"
+            >
+              <div>
+                <div className="font-bold">Route Updated Automatically</div>
+                <div className="text-[11px] mt-0.5">{rerouteNotice.text}</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRerouteNotice(null)}
+                className="text-[11px] font-bold underline shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {allRoutesClosed ? (
+            <div className="p-3.5 rounded-2xl bg-red-50 border-2 border-red-300 text-xs text-red-950 space-y-2">
+              <div className="font-extrabold flex items-center gap-1.5">
+                <XCircle className="w-4 h-4 text-red-700 shrink-0" />
+                <span>All available routes are closed — do not proceed.</span>
+              </div>
+              <p className="text-[11px] text-red-900">
+                Turn guidance has been stopped for safety. Wait in a safe location, check official local updates, or call emergency services.
+              </p>
+              <a
+                href="tel:112"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs"
+              >
+                <PhoneCall className="w-3.5 h-3.5" />
+                <span>Call 112 Emergency</span>
+              </a>
+            </div>
+          ) : isNavigating || (routeStatus.allowNavigation && !routeStatus.isBlocked && !routeData?.both_routes_closed) ? (
             <div className="flex gap-2">
               <button
                 type="button"
@@ -494,7 +695,7 @@ export default function RouteOutputView({
             </div>
           ) : (
             <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-2">
-              <div className="font-bold">Both primary and backup routes are blocked — turn guidance stopped.</div>
+              <div className="font-bold">This route is blocked — turn guidance stopped.</div>
               <a
                 href="tel:112"
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-600 text-white font-bold text-xs"
@@ -506,8 +707,17 @@ export default function RouteOutputView({
           )}
 
           {gpsMeta.error && (
-            <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
-              {gpsMeta.error} {gpsMeta.updated_at ? `Last updated: ${new Date(gpsMeta.updated_at).toLocaleTimeString()}` : ''}
+            <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 space-y-1">
+              <div className="font-bold">{gpsMeta.error}</div>
+              {gpsMeta.recovery && <div>{gpsMeta.recovery}</div>}
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                {gpsMeta.updated_at && <span>Last fix: {new Date(gpsMeta.updated_at).toLocaleTimeString()}</span>}
+                {onGeolocate && (
+                  <button type="button" onClick={onGeolocate} className="font-bold underline">
+                    Retry GPS
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -557,29 +767,69 @@ export default function RouteOutputView({
           </div>
         </div>
 
-        {/* Alternative Route Info (Issues 6 & 7: only shown if distinct, full wrapping text) */}
-        {alt ? (
-          <div
-            className={`p-3.5 rounded-2xl border transition ${
-              showAlternativeFocus
-                ? 'bg-[#FCE9DD]/60 border-[#F28C45]'
-                : 'bg-[#FFF9F5] border-[#F0E5DD]'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-xs font-bold text-[#202124]">Alternative Route</div>
-              <span
-                className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                  alt.is_fully_passable ? 'bg-yellow-100 text-yellow-800' : 'bg-red-100 text-red-700'
-                }`}
-              >
-                {alt.is_fully_passable ? 'Caution' : 'Higher Hazard'}
-              </span>
+        {/* Ranked Route Options & Switcher (Primary + Safe Alternatives) */}
+        {routeCandidates.length > 1 ? (
+          <div className="space-y-2">
+            <div className="text-xs font-bold text-[#202124]">
+              Available Routes ({routeCandidates.length}) — tap to switch
             </div>
-            <div className="text-xs text-[#737373] mt-1 break-words leading-relaxed">
-              {alt.total_distance_km} km {routeState.distanceKind} • {altEtaMin != null ? `~${altEtaMin} min` : t(lang, 'eta_unavailable')}
-              {alt.is_fully_passable === false ? ' • Restricted' : ' • Conditions unverified'}
-            </div>
+            {routeCandidates.map((cand, idx) => {
+              const isSelected = idx === selectedRouteIdx;
+              const candEta = getDisplayEta({ ...routeData, safe_corridor: cand }, vehicleType);
+              const isCandBlocked = cand.is_fully_passable === false || cand.liveBlockingCount > 0;
+              return (
+                <button
+                  key={`${cand.label}-${idx}`}
+                  type="button"
+                  onClick={() => {
+                    setSelectedRouteIdx(idx);
+                    setShowAlternativeFocus(false);
+                    setNavStepIdx(0);
+                    setRerouteNotice({
+                      reason: 'manual_switch',
+                      text: `Switched to ${cand.label || `Route ${idx + 1}`}.`,
+                      at: new Date().toISOString(),
+                    });
+                  }}
+                  className={`w-full text-left p-3.5 rounded-2xl border transition ${
+                    isSelected
+                      ? 'bg-[#FCE9DD]/65 border-[#F28C45] shadow-sm'
+                      : 'bg-[#FFF9F5] border-[#F0E5DD] hover:border-[#F6B17A]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-[#202124]">
+                      {isSelected ? '✓ ' : ''}
+                      {idx === 0 ? 'Recommended Option' : `Alternative ${idx}`}
+                      {cand.label && idx > 0 ? ` · ${cand.label}` : ''}
+                    </div>
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                        isCandBlocked
+                          ? 'bg-red-100 text-red-700'
+                          : cand.demoBlockingCount > 0
+                          ? 'bg-amber-100 text-amber-900'
+                          : 'bg-emerald-100 text-emerald-800'
+                      }`}
+                    >
+                      {isCandBlocked
+                        ? 'Blocked / Closure'
+                        : cand.demoBlockingCount > 0
+                        ? 'DEMO Closure Hit'
+                        : 'Clear in data'}
+                    </span>
+                  </div>
+                  <div className="text-xs text-[#737373] mt-1 break-words leading-relaxed">
+                    {cand.total_distance_km} km {routeState.distanceKind} • {candEta != null ? `~${candEta} min` : t(lang, 'eta_unavailable')}
+                    {isCandBlocked
+                      ? ' • Avoid this route'
+                      : cand.segments?.length
+                      ? ` • ${cand.segments.length} steps`
+                      : ' • Conditions unverified'}
+                  </div>
+                </button>
+              );
+            })}
           </div>
         ) : (
           <div className="p-3 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] text-xs text-[#737373]">
