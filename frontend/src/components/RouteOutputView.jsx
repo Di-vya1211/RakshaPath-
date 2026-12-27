@@ -37,6 +37,7 @@ import {
   isAllRoutesClosed,
 } from '../api/navigationUtils';
 import { checkVoiceAvailability, speakVoiceAlert, stopVoiceAlert } from '../api/voiceAlerts';
+import { getVehicleNavProfile, computeVehicleEtaMin, getProviderVehicleCapability } from '../api/vehicleNavigation';
 import { VEHICLE_PROFILES } from '../api/embeddedEngine';
 import { deriveRouteStatus, filterFacilitiesNearRoute, getDisplayEta, getRouteState } from '../api/reportUtils';
 import { t } from '../api/i18n';
@@ -355,12 +356,19 @@ export default function RouteOutputView({
   const segments = safe?.segments || [];
   const routeStatus = useMemo(() => deriveRouteStatus(effectiveRouteData), [effectiveRouteData]);
   const routeState = useMemo(() => getRouteState(effectiveRouteData, vehicleType), [effectiveRouteData, vehicleType]);
-  const displayEtaMin = routeState.etaMin;
+  const displayEtaMin =
+    vehicleType === 'heavy_vehicle' && routeState.showEta && !routeState.isBlocked && !routeState.isOutOfCoverage && !routeState.isInvalid
+      ? computeVehicleEtaMin(safe?.total_distance_km, 'heavy_vehicle', routeData?.source === 'osrm' ? 0.85 : 0.7)
+      : routeState.etaMin;
   const altEtaMin = useMemo(
     () => (alt ? getDisplayEta({ ...effectiveRouteData, safe_corridor: alt }, vehicleType) : null),
     [alt, effectiveRouteData, vehicleType]
   );
-  const profile = VEHICLE_PROFILES[vehicleType] || VEHICLE_PROFILES.car;
+  const profile = VEHICLE_PROFILES[vehicleType] || getVehicleNavProfile(vehicleType);
+  const vehicleCapability = useMemo(
+    () => getProviderVehicleCapability({ vehicleId: vehicleType, routeData }),
+    [vehicleType, routeData]
+  );
 
   // Filter facilities strictly near the USER'S current location (<= 50 km region radius; fallback to nearest in-region)
   const userLocationAnchor = userGpsCoords || originCoords || mapCenter;
@@ -599,6 +607,16 @@ export default function RouteOutputView({
                 ? 'OSRM road route'
                 : 'Straight-line estimate'}
             </span>
+
+            <span
+              className={`px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                vehicleCapability.level === 'unverified'
+                  ? 'bg-amber-50 text-amber-900 border-amber-300'
+                  : 'bg-sky-50 text-sky-900 border-sky-200'
+              }`}
+            >
+              {vehicleCapability.badge}
+            </span>
           </div>
 
           <h1 className="font-display text-lg sm:text-xl font-extrabold text-[#202124] mt-2 leading-snug">
@@ -607,6 +625,23 @@ export default function RouteOutputView({
           <p className="text-xs text-[#737373] mt-0.5 break-words">
             {profile.name} • {routeStatus.code === 'safe' ? 'Road conditions are not independently verified.' : routeStatus.reason}
           </p>
+          {vehicleCapability.warning && (
+            <div
+              role="note"
+              className={`mt-2 p-2.5 rounded-xl border text-[11px] flex items-start gap-2 ${
+                vehicleType === 'heavy_vehicle'
+                  ? 'bg-red-50 border-red-300 text-red-950 font-semibold'
+                  : 'bg-amber-50 border-amber-200 text-amber-950'
+              }`}
+            >
+              <AlertTriangle
+                className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                  vehicleType === 'heavy_vehicle' ? 'text-red-700' : 'text-amber-700'
+                }`}
+              />
+              <span>{vehicleCapability.warning}</span>
+            </div>
+          )}
           <TravelContext mode={travelMode} region={currentCityId} />
         </div>
 
@@ -819,7 +854,10 @@ export default function RouteOutputView({
             </div>
             {routeCandidates.map((cand, idx) => {
               const isSelected = idx === selectedRouteIdx;
-              const candEta = getDisplayEta({ ...routeData, safe_corridor: cand }, vehicleType);
+              const candEta =
+                vehicleType === 'heavy_vehicle' && routeState.showEta && !routeState.isOutOfCoverage && !routeState.isInvalid
+                  ? computeVehicleEtaMin(cand.total_distance_km, 'heavy_vehicle', routeData?.source === 'osrm' ? 0.85 : 0.7)
+                  : getDisplayEta({ ...routeData, safe_corridor: cand }, vehicleType);
               const isCandBlocked = cand.is_fully_passable === false || cand.liveBlockingCount > 0;
               return (
                 <button

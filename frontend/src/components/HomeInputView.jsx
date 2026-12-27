@@ -58,6 +58,7 @@ const TRAVEL_TYPES = [
   { id: 'walking', label: 'Walking', sub: 'Footpaths & walkways', icon: Footprints, restricted: false },
   { id: 'bike', label: 'Bike / Scooty', sub: 'Two-wheeler', icon: Bike, restricted: false },
   { id: 'car', label: 'Car', sub: 'Standard passenger car', icon: Car, restricted: false },
+  { id: 'heavy_vehicle', label: 'Heavy Vehicle', sub: 'Truck / tanker (limits unverified)', icon: Truck, restricted: false },
   { id: 'auto', label: 'Auto Rickshaw', sub: 'Three-wheeler', icon: Car, restricted: false },
   { id: 'bus', label: 'Bus', sub: 'Passenger bus', icon: Truck, restricted: false },
   { id: 'ambulance', label: 'Ambulance', sub: 'Emergency medical unit', icon: Ambulance, restricted: true },
@@ -743,6 +744,11 @@ export default function HomeInputView({
                   </div>
                   <span className="text-xs font-bold text-[#202124]">{tr.label}</span>
                   <span className="text-[11px] text-[#737373]">{tr.sub}</span>
+                  {tr.id === 'heavy_vehicle' && (
+                    <span className="text-[10px] text-amber-800 font-semibold mt-1 leading-tight">
+                      Routing does not enforce weight, height, or bridge limits.
+                    </span>
+                  )}
                   {tr.restricted && (
                     <span className="text-[10px] text-orange-700 font-semibold mt-1 leading-tight">
                       For specially equipped vehicles only. Choose &apos;Car&apos; for a regular car.

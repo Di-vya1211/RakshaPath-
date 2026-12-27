@@ -15,6 +15,7 @@ import {
 import { realtimeClient } from './realtimeClient';
 import { haversineKm, computeConsistentEta } from './reportUtils';
 import { scoreAndRankAlternatives } from './navigationUtils';
+import { getVehicleNavProfile, computeVehicleEtaMin } from './vehicleNavigation';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? 'https://rakshapath-backend-production.up.railway.app' : 'http://localhost:8000');
 const OSRM_BASE = import.meta.env.VITE_OSRM_BASE_URL || 'https://router.project-osrm.org';
@@ -113,7 +114,9 @@ function buildOsrmRouteCandidate(osrmRoute, vehicle, label) {
         maneuver_modifier: mMod,
         location: Array.isArray(st.maneuver?.location) ? st.maneuver.location : null,
         distance_km: stepKm,
-        transit_time_min: computeConsistentEta(stepKm, vehicle, 0.85),
+        transit_time_min: vehicle === 'heavy_vehicle'
+          ? computeVehicleEtaMin(stepKm, vehicle, 0.85)
+          : computeConsistentEta(stepKm, vehicle, 0.85),
         is_passable: true,
       };
     });
@@ -122,7 +125,9 @@ function buildOsrmRouteCandidate(osrmRoute, vehicle, label) {
     label,
     coordinates: osrmRoute.geometry.coordinates,
     total_distance_km: totalDist,
-    estimated_transit_time_min: computeConsistentEta(totalDist, vehicle, 0.85),
+    estimated_transit_time_min: vehicle === 'heavy_vehicle'
+      ? computeVehicleEtaMin(totalDist, vehicle, 0.85)
+      : computeConsistentEta(totalDist, vehicle, 0.85),
     average_risk_multiplier: 1.5,
     is_fully_passable: true,
     status_reason: 'Road geometry via OSRM; hazard closures not verified',
@@ -782,11 +787,12 @@ export const api = {
     const [originLon,originLat]=start;
     const [destLon,destLat]=end;
 
+    const navVehicle = getVehicleNavProfile(vehicle || 'ambulance');
     const backendVehicleMap = {
       ndrf_truck: 'rescue_truck',
       flood_boat: 'boat_truck',
     };
-    const backendVehicle = backendVehicleMap[vehicle] || vehicle || 'ambulance';
+    const backendVehicle = backendVehicleMap[vehicle] || navVehicle.backendVehicle || vehicle || 'ambulance';
 
     const straightLineKm =
       originLat != null && originLon != null && destLat != null && destLon != null
@@ -866,41 +872,52 @@ export const api = {
         // try OSRM real road geometry next
       }
 
-      // 2. OSRM road-snapped routing with retry + backoff + cache
-      const osrmProfile = vehicle === 'walking' ? 'foot' : 'driving';
-      const cacheKey = `${originLat.toFixed(4)},${originLon.toFixed(4)}->${destLat.toFixed(4)},${destLon.toFixed(4)}:${osrmProfile}`;
+      // 2. OSRM road-snapped routing with vehicle profile fallback + retry + cache
+      const osrmCandidates = navVehicle.osrmProfiles || (vehicle === 'walking' ? ['foot'] : ['driving']);
+      let osrmProfileUsed = osrmCandidates[0];
+      let osrmProfileFallback = false;
       let osrmError = null;
       let osrmData = null;
 
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const osrmUrl = `${OSRM_BASE}/route/v1/${osrmProfile}/${originLon},${originLat};${destLon},${destLat}?overview=full&geometries=geojson&steps=true&alternatives=true`;
-          const r = await fetch(osrmUrl, { signal: AbortSignal.timeout(10000 + attempt * 3000) });
-          if (r.status === 429) {
-            osrmError = 'rate_limited';
-            await new Promise((res) => setTimeout(res, 400 * (attempt + 1)));
-            continue;
-          }
-          if (!r.ok) {
-            osrmError = `http_${r.status}`;
-            continue;
-          }
-          const parsed = await r.json();
-          if (!connects(parsed?.routes?.[0]?.geometry?.coordinates,start,end)) {
-            osrmError = 'empty_routes';
-            break;
-          }
-          osrmData = parsed;
-          OSRM_ROUTE_CACHE.set(cacheKey, parsed);
-          break;
-        } catch (err) {
-          osrmError = err?.name === 'TimeoutError' ? 'timeout' : 'network_error';
-          if (attempt === 0) await new Promise((res) => setTimeout(res, 300));
-        }
-      }
+      for (let pIdx = 0; pIdx < osrmCandidates.length; pIdx++) {
+        const candidateProfile = osrmCandidates[pIdx];
+        const cacheKey = `${originLat.toFixed(4)},${originLon.toFixed(4)}->${destLat.toFixed(4)},${destLon.toFixed(4)}:${candidateProfile}`;
 
-      if (!osrmData && OSRM_ROUTE_CACHE.has(cacheKey)) {
-        osrmData = OSRM_ROUTE_CACHE.get(cacheKey);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const osrmUrl = `${OSRM_BASE}/route/v1/${candidateProfile}/${originLon},${originLat};${destLon},${destLat}?overview=full&geometries=geojson&steps=true&alternatives=true`;
+            const r = await fetch(osrmUrl, { signal: AbortSignal.timeout(10000 + attempt * 3000) });
+            if (r.status === 429) {
+              osrmError = 'rate_limited';
+              await new Promise((res) => setTimeout(res, 400 * (attempt + 1)));
+              continue;
+            }
+            if (!r.ok) {
+              osrmError = `http_${r.status}`;
+              break;
+            }
+            const parsed = await r.json();
+            if (!connects(parsed?.routes?.[0]?.geometry?.coordinates, start, end)) {
+              osrmError = 'empty_routes';
+              break;
+            }
+            osrmData = parsed;
+            osrmProfileUsed = candidateProfile;
+            osrmProfileFallback = pIdx > 0;
+            OSRM_ROUTE_CACHE.set(cacheKey, parsed);
+            break;
+          } catch (err) {
+            osrmError = err?.name === 'TimeoutError' ? 'timeout' : 'network_error';
+            if (attempt === 0) await new Promise((res) => setTimeout(res, 300));
+          }
+        }
+
+        if (!osrmData && OSRM_ROUTE_CACHE.has(cacheKey)) {
+          osrmData = OSRM_ROUTE_CACHE.get(cacheKey);
+          osrmProfileUsed = candidateProfile;
+          osrmProfileFallback = pIdx > 0;
+        }
+        if (osrmData) break;
       }
 
       if (osrmData?.routes?.[0]?.geometry?.coordinates?.length > 1) {
@@ -920,6 +937,9 @@ export const api = {
             success: true,
             both_routes_closed: allBlockedByClosures,
             source: 'osrm',
+            osrm_profile_used: osrmProfileUsed,
+            osrm_profile_fallback: osrmProfileFallback,
+            vehicle_requested: vehicle,
             data_quality: 'osrm_road_geometry_unverified_hazards',
             is_road_verified: false,
             straight_line_km: straightLineKm,
@@ -927,6 +947,10 @@ export const api = {
             has_distinct_backup: altCands.length > 0,
             banner: allBlockedByClosures
               ? 'All available road options intersect reported road closures. Do not proceed.'
+              : navVehicle.isHeavyVehicle
+              ? 'OSRM driving route only — NOT verified for heavy vehicle weight, height, or width limits. Flooding and closures are unverified.'
+              : osrmProfileFallback
+              ? `OSRM ${osrmCandidates[0]} profile unavailable; showing ${osrmProfileUsed} route. Flooding and closures are unverified.`
               : 'Road directions from OSRM. Flooding and closures are unverified.',
             safe_corridor: {
               ...primaryCand,
