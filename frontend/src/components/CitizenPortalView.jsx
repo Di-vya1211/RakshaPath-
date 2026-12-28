@@ -8,12 +8,14 @@ import {
   FileWarning,
   ArrowRight,
   Home,
+  Mountain,
 } from 'lucide-react';
 import MapView from './MapView';
 import CivilianSafetyCard from './CivilianSafetyCard';
 import { VEHICLE_PROFILES } from '../api/embeddedEngine';
 import { api } from '../api/client';
 import { getDisplayEta, getRouteState, haversineKm } from '../api/reportUtils';
+import { t } from '../api/i18n';
 
 export default function CitizenPortalView({
   focusSection = 'alerts',
@@ -34,6 +36,8 @@ export default function CitizenPortalView({
   disasterType,
   onFindRouteView,
   onOpenReportsView,
+  onOpenRoadStatus = null,
+  lang = 'en',
 }) {
   const [safetySummary, setSafetySummary] = useState(null);
   const [shelters, setShelters] = useState([]);
@@ -131,6 +135,16 @@ export default function CitizenPortalView({
             </p>
           </div>
           <div className="flex items-center gap-2.5 flex-wrap">
+            {onOpenRoadStatus && (
+              <button
+                type="button"
+                onClick={onOpenRoadStatus}
+                className="px-4 py-2.5 rounded-2xl bg-white border border-[#F0E5DD] hover:border-[#F28C45] text-[#202124] font-bold text-xs flex items-center gap-2 transition"
+              >
+                <Mountain className="w-4 h-4 text-[#E87532]" />
+                <span>{t(lang, 'road_status_title')}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => (onFindRouteView ? onFindRouteView() : onGeolocate?.())}

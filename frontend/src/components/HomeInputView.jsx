@@ -117,6 +117,7 @@ export default function HomeInputView({
   operatingMode = 'hybrid',
   activeTrip = null,
   onResumeTrip = null,
+  onOpenRoadStatus = null,
   initialTravelMode = 'auto',
   previousPlan,
   onFindSafeRoute,
@@ -450,6 +451,29 @@ export default function HomeInputView({
 
       {/* Main Trip Card */}
       <form onSubmit={handleFindRouteClick} className="max-w-2xl mx-auto px-4 sm:px-6 -mt-4 space-y-5">
+        {onOpenRoadStatus && (
+          <button
+            type="button"
+            onClick={onOpenRoadStatus}
+            className="w-full p-3.5 rounded-2xl bg-white border border-[#F0E5DD] hover:border-[#F28C45] shadow-sm flex items-center justify-between gap-3 text-left transition"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-[#FCE9DD] text-[#E87532] flex items-center justify-center shrink-0">
+                <Mountain className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-[#202124] truncate">
+                  {t(lang, 'road_status_check_cta')}
+                </div>
+                <div className="text-[11px] text-[#737373] truncate">
+                  {t(lang, 'road_status_unknown_warning')}
+                </div>
+              </div>
+            </div>
+            <ArrowRight className="w-4 h-4 text-[#E87532] shrink-0" />
+          </button>
+        )}
+
         {activeTrip?.active && onResumeTrip && (
           <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3 text-xs">
             <div className="font-bold text-emerald-900">

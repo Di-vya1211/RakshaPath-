@@ -4,6 +4,7 @@ import SplashScreen from './components/SplashScreen';
 import AuthPage from './components/AuthPage';
 import HomeInputView from './components/HomeInputView';
 import RouteOutputView from './components/RouteOutputView';
+import RoadStatusView from './components/RoadStatusView';
 import MyReportsView from './components/MyReportsView';
 import ProfileView from './components/ProfileView';
 import MapView from './components/MapView';
@@ -38,6 +39,7 @@ const ALL_VIEWS = [
   'login',
   'home',
   'route',
+  'road-status',
   'reports',
   'alerts',
   'nearby',
@@ -867,6 +869,7 @@ export default function App() {
           operatingMode={operatingMode}
           activeTrip={activeTrip}
           onResumeTrip={() => handleSelectView('route')}
+          onOpenRoadStatus={() => handleSelectView('road-status')}
           onOpenSOS={() => setIsSOSOpen(true)}
           initialTravelMode={customRouteEndpoints?.travelMode}
           previousPlan={customRouteEndpoints}
@@ -926,6 +929,15 @@ export default function App() {
         />
       )}
 
+      {/* 4b. Road Segment Status ("Is my road safe?") */}
+      {!isOpsRestricted && activeView === 'road-status' && (
+        <RoadStatusView
+          lang={lang}
+          operatingMode={operatingMode}
+          onBackHome={() => handleSelectView('home')}
+        />
+      )}
+
       {/* 5. My Reports Page */}
       {!isOpsRestricted && activeView === 'reports' && (
         <MyReportsView onSelectCity={handleSelectCity}
@@ -962,6 +974,8 @@ export default function App() {
           onReportIncident={handleReportIncident}
           onFindRouteView={() => handleSelectView('home')}
           onOpenReportsView={() => handleSelectView('reports')}
+          onOpenRoadStatus={() => handleSelectView('road-status')}
+          lang={lang}
         />
       )}
 
