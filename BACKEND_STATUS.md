@@ -1,118 +1,113 @@
 # RakshaPath — Backend Status (Member 3)
 
+- **Live URL:** `https://rakshapath-backend-production.up.railway.app`
+- **Railway Service:** `rakshapath-backend` (`d1dadde7-ac08-4b56-80aa-8175df1568ea`, owner: Tanuj Kumar Singh / `@tanujthakur9027-stack`)
 - **Branch:** `feature/backend` (`https://github.com/Di-vya1211/RakshaPath-/tree/feature/backend`)
-- **Commit:** See latest commit on `feature/backend` (updated after pushing this file)
-- **Database:** Neon PostgreSQL 17 (`rakshapath-db` / `icy-dust-79810636`, database `neondb`, region `aws-ap-southeast-1`, 24 tables provisioned)
-- **Existing Railway Service:** `rakshapath-backend` (`https://rakshapath-backend-production.up.railway.app`)
-  - **Live Status (2026-12-28):** Running an older build (`build_sha: fcd1dd106ce8fc5b18ffb81425e7cb5b8769fe29`) from `tanujthakur9027-stack/RakshaPath-`, with **no environment variables defined** (`DATABASE_URL`, `RAKSHAPATH_JWT_SECRET`, `FRONTEND_URL` are unset).
-  - `GET /` → `200 OK`
-  - `GET /ops/status` → `200 OK`
-  - `GET /health/live` → `404 Not Found` (not deployed from `feature/backend` yet)
-  - `GET /health/ready` → `404 Not Found` (not deployed from `feature/backend` yet)
+- **Deployed Commit:** `9eefc8e` (`Dockerfile.backend`, `healthcheckPath: /health/ready`, `healthcheckTimeout: 180`)
+- **Database:** Neon PostgreSQL 17 (`rakshapath-db` / `icy-dust-79810636`, database `neondb`, region `aws-ap-southeast-1`, 24 tables)
+- **Env Vars Configured (names only):** `DATABASE_URL`, `FRONTEND_URL`, `RAKSHAPATH_ENV`, `RAKSHAPATH_JWT_SECRET`
+- **PR to `develop`:** https://github.com/Di-vya1211/RakshaPath-/compare/develop...feature/backend *(0 conflicts with `origin/develop` `f1dd95c`)*
 
 ---
 
-## 1. SOS Wording Fix
-- Replaced `"Civilian SOS registered. Emergency dispatch alerted."` and `"dispatched_to_rakshapath_command..."` in:
-  - `backend/raksh_path/api/app.py` (`POST /civilian/sos` response + `citizen.report` WebSocket payload)
-  - `backend/raksh_path/integrations/emergency_services.py` (`submit_sos` return value + `sos_record` + `sos.created` WebSocket payload)
-- Exact wording now returned (when live CAD credentials are not configured):
-  > `"DEMO ONLY: no emergency services have been contacted. If you are in danger, call 112 now."`
-- Added explicit flags: `is_demo: true`, `real_dispatch: false`.
-- **Frontend/test dependency check:** No frontend file or test asserts on `"Emergency dispatch alerted"` or `"dispatched_to_rakshapath_command"`. `frontend/src/api/client.js:915` calls `/civilian/sos`; `tests/test_rakshapath3.py` checks `share_token is not None` and `"dial_112" in sos_data["offline_fallback"]`. Frontend files were **not** edited.
-
-## 2. Security Checks & CORS
-- `/auth/switch-role` now verifies the requested role against the persisted user record (`get_user_record`) instead of trusting stale JWT claims. Tested: citizens receive `403` attempting to switch to `field_crew`, `dispatcher`, `commander`, or `admin`.
-- Added `_sanitize_report_for_viewer()` to both `GET /reports` and `GET /reports/field`: non-staff non-owner callers see `reporter_id: "redacted"`, `reporter_callsign: "Citizen"`, no `client_report_id`, and `lat`/`lon` rounded to 2 decimals (`gps_precision: "area_masked"`).
-- Restricted CORS in `backend/raksh_path/api/app.py` to `http://localhost:5173` plus comma-separated origins from `FRONTEND_URL` (documented in `.env.example`). Verified `http://localhost:5173` is allowed and `https://evil.example` is rejected.
-
-## 3. Full Test Suite (Local)
-Command:
-```powershell
-$env:PYTHONPATH="backend"; py -3.11 -m pytest -q tests backend/tests
-```
-Result:
+## 1. Live Health & Auth Flow (Neon PostgreSQL)
 ```text
-90 passed, 1 warning in 30.43s
-```
+GET  /health/live   -> HTTP 200: {'status': 'ok', 'service': 'rakshapath-api'}
+GET  /health/ready  -> HTTP 200: {'status': 'ready', 'database': 'connected', 'database_backend': 'neon_postgresql', 'jwt_secret_configured': True}
 
-## 4. Auth Flow (Local SQLite — Live Neon Pending Env Vars)
-Live verification against Neon on Railway is **pending** until `rakshapath-backend` deploys `feature/backend` with `DATABASE_URL`, `RAKSHAPATH_JWT_SECRET`, and `FRONTEND_URL`. Local run output:
+POST /auth/register (TEST account) -> HTTP 201
+POST /auth/login                   -> HTTP 200 (role=citizen, tokens issued)
+POST /auth/refresh                 -> HTTP 200 (new access token issued)
+GET  /auth/me                      -> HTTP 200
+POST /auth/logout                  -> HTTP 200 ('Session revoked.')
+```
+Neon confirmed `users`, `field_reports`, and `revoked_tokens` (`revoked_count=1`) persisted directly in PostgreSQL.
+
+## 2. All 6 Live ML Endpoints (Railway)
 ```text
-POST /auth/register: 201 {'success': True}
-POST /auth/login: 200 role= citizen has_tokens= True
-POST /auth/refresh: 200 has_new_access_token= True
-GET /auth/me: 200 sub= TEST_CIT_5a0e59 role= citizen
-POST /auth/logout: 200 {'success': True, 'message': 'Session revoked.'}
-GET /auth/me (after logout): 401 {'detail': 'Authentication session has been revoked'}
+GET  /api/ml/health                               -> HTTP 200 {"model":"rain_research_v1","status":"ready","inference_backend":"portable_json","research_only":true,"weather_provider":"not_checked","flood_prediction":false}
+POST /api/ml/rainfall {lat:27.1767, lon:78.0081}  -> HTTP 200 {"status":"available","date_ist":"2026-12-28","daily_rain_estimate_mm":0.969,"model":"rain_research_v1","inference_backend":"portable_json",...}
+POST /api/ml/weather  {lat:27.1767, lon:78.0081}  -> HTTP 200 {"status":"available","precipitation_mm":9.2,"snowfall_cm":0.0,"peak_sampled_wind_kmh":11.5,"peak_gust_kmh":25.9,"source":"Open-Meteo",...}
+POST /api/ml/terrain  {lat:27.1767, lon:78.0081}  -> HTTP 200 {"elevation_m":170.0,"slope_deg":0.7161599454704085,"local_relief_m":4.0,"source":"Copernicus GLO-90 via Open-Meteo"}
+POST /api/ml/mountain {lat:30.7352, lon:79.0669}  -> HTTP 200 {"mode":"mountain","status":"available","official_alerts":"not_checked","source":"Open-Meteo",...}
+POST /api/ml/coastal  {lat:18.9220, lon:72.8347}  -> HTTP 200 {"mode":"coastal","status":"available","official_alerts":"not_checked","source":"Open-Meteo",...}
 ```
 
-## 5. End-to-End Workflow Trace on ONE Report ID (`FREP-3185B165`, TEST accounts, Local)
+## 3. Live SOS Demo Wording
 ```text
-STEP 0 | POST /reports                                            | role=citizen    | HTTP 200 | stage=Reported          | 2026-12-28T14:14:33.789210+00:00
-STEP 1 | POST /api/v1/workflow/reports/FREP-3185B165/transition   | role=field_crew | HTTP 200 | stage=Assigned          | 2026-12-28T14:14:33.838543+00:00
-STEP 2 | POST /api/v1/workflow/reports/FREP-3185B165/transition   | role=field_crew | HTTP 200 | stage=Accepted          | 2026-12-28T14:14:33.871577+00:00
-STEP 3 | POST /api/v1/workflow/reports/FREP-3185B165/transition   | role=field_crew | HTTP 200 | stage=Arrived           | 2026-12-28T14:14:33.905882+00:00
-STEP 4 | POST /api/v1/workflow/reports/FREP-3185B165/transition   | role=field_crew | HTTP 200 | stage=Field verified    | 2026-12-28T14:14:33.977619+00:00
-STEP 5 | POST /api/v1/workflow/reports/FREP-3185B165/transition   | role=dispatcher | HTTP 200 | stage=Dispatch verified | 2026-12-28T14:14:34.074143+00:00
-STEP 6 | POST /api/v1/workflow/reports/FREP-3185B165/transition   | role=commander  | HTTP 200 | stage=Approved          | 2026-12-28T14:14:34.100034+00:00
-STEP 7 | POST /api/v1/workflow/reports/FREP-3185B165/transition   | role=field_crew | HTTP 200 | stage=Work completed    | 2026-12-28T14:14:34.126228+00:00
-STEP 8 | POST /api/v1/workflow/reports/FREP-3185B165/transition   | role=admin      | HTTP 200 | stage=Resolved          | 2026-12-28T14:14:34.152415+00:00
+POST /civilian/sos -> HTTP 200
+  message: "DEMO ONLY: no emergency services have been contacted. If you are in danger, call 112 now."
+  is_demo: true
+  real_dispatch: false
+  delivery_status: "demo_only_no_emergency_services_contacted"
 ```
-Final timeline (`GET /api/v1/workflow/reports/FREP-3185B165/timeline`, `HTTP 200`, `current_stage=Resolved`, `entries=9`):
+
+## 4. Live E2E Workflow (`FREP-2EE9B406`, TEST data only)
 ```text
-2026-12-28T14:14:33.809791+00:00 | None -> Reported                  | by TEST_CITIZEN_01 (citizen)       | next=field_crew
-2026-12-28T14:14:33.856595+00:00 | Reported -> Assigned              | by TEST_FIELD_CREW_01 (field_crew) | next=field_crew
-2026-12-28T14:14:33.887125+00:00 | Assigned -> Accepted              | by TEST_FIELD_CREW_01 (field_crew) | next=field_crew
-2026-12-28T14:14:33.925566+00:00 | Accepted -> Arrived               | by TEST_FIELD_CREW_01 (field_crew) | next=field_crew
-2026-12-28T14:14:34.059688+00:00 | Arrived -> Field verified         | by TEST_FIELD_CREW_01 (field_crew) | next=dispatcher
-2026-12-28T14:14:34.086478+00:00 | Field verified -> Dispatch verified | by TEST_DISPATCHER_01 (dispatcher)| next=commander
-2026-12-28T14:14:34.112258+00:00 | Dispatch verified -> Approved     | by TEST_COMMANDER_01 (commander)   | next=field_crew
-2026-12-28T14:14:34.137090+00:00 | Approved -> Work completed        | by TEST_FIELD_CREW_01 (field_crew) | next=admin
-2026-12-28T14:14:34.162380+00:00 | Work completed -> Resolved        | by TEST_ADMIN_01 (admin)           | next=None
+STEP 0 | POST /reports                                           | role=citizen    | HTTP 200 | stage=Reported          | 2026-12-28T14:44:21.990541+00:00
+STEP 1 | POST /api/v1/workflow/reports/FREP-2EE9B406/transition  | role=field_crew | HTTP 200 | stage=Assigned          | 2026-12-28T14:44:53.936748+00:00
+STEP 2 | POST /api/v1/workflow/reports/FREP-2EE9B406/transition  | role=field_crew | HTTP 200 | stage=Accepted          | 2026-12-28T14:45:57.606046+00:00
+STEP 3 | POST /api/v1/workflow/reports/FREP-2EE9B406/transition  | role=field_crew | HTTP 200 | stage=Arrived           | 2026-12-28T14:46:16.009081+00:00
+STEP 4 | POST /api/v1/workflow/reports/FREP-2EE9B406/transition  | role=field_crew | HTTP 200 | stage=Field verified    | 2026-12-28T14:46:34.728384+00:00
+STEP 5 | POST /api/v1/workflow/reports/FREP-2EE9B406/transition  | role=dispatcher | HTTP 200 | stage=Dispatch verified | 2026-12-28T14:46:53.154481+00:00
+STEP 6 | POST /api/v1/workflow/reports/FREP-2EE9B406/transition  | role=commander  | HTTP 200 | stage=Approved          | 2026-12-28T14:47:11.954743+00:00
+STEP 7 | POST /api/v1/workflow/reports/FREP-2EE9B406/transition  | role=field_crew | HTTP 200 | stage=Work completed    | 2026-12-28T14:47:30.530892+00:00
+STEP 8 | POST /api/v1/workflow/reports/FREP-2EE9B406/transition  | role=admin      | HTTP 200 | stage=Resolved          | 2026-12-28T14:47:45.593516+00:00
+```
+Final timeline (`GET /api/v1/workflow/reports/FREP-2EE9B406/timeline`): `HTTP 200`, `current_stage=Resolved`, `entries=9`.
+
+## 5. Live Privacy Check (Second Citizen vs First Citizen)
+```text
+GET /reports?region_id=prayagraj&limit=200 (citizen 2)              -> HTTP 200 | reporter_id=redacted | callsign=Citizen | description=None | gps_precision=area_masked
+GET /api/v1/workflow/reports/FREP-2EE9B406/timeline (citizen 2)     -> HTTP 403 | {'detail': "Not authorized to view this report's timeline"}
+GET /api/v1/workflow/reports/FREP-2EE9B406/timeline (anonymous)     -> HTTP 401
 ```
 
-## 6. Neon `ml_feedback_samples` Schema & Sample
-Queried directly from Neon project `icy-dust-79810636` (`neondb`):
+## 6. Live CORS Preflight (`https://rakshapath-divya.vercel.app`)
+```text
+OPTIONS /health/ready -> HTTP 400
+  access-control-allow-credentials: true
+  access-control-allow-headers: Authorization,Content-Type
+  access-control-allow-methods: DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY
+  access-control-max-age: 600
+  vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network
+  x-request-id: req-5aab2a185fda
+```
+**Pending fix:** No `access-control-allow-origin` header was returned — update `FRONTEND_URL` in Railway to `https://rakshapath-divya.vercel.app` (exact origin, no trailing slash).
 
-| Column | Type | Nullable | Default |
-|---|---|---|---|
-| `id` | `text` | NO | — |
-| `report_id` | `text` | NO | — |
-| `region_id` | `text` | NO | — |
-| `edge_id` | `text` | YES | — |
-| `predicted_depth_m` | `double precision` | YES | — |
-| `observed_depth_m` | `double precision` | YES | — |
-| `vehicle_accessibility` | `text` | YES | — |
-| `label_verified` | `integer` | YES | `1` |
-| `created_at` | `text` | NO | — |
+## 7. Verify Request/Response & Anonymized `ml_feedback_samples` Row (Neon)
+Request:
+```json
+POST /reports/field/FREP-2EE9B406/verify
+{"status": "verified", "notes": "TEST authorized dispatcher verification"}
+```
+Response:
+```text
+HTTP 200 | success=True | graph_updated=True | ml_sample_recorded=True
+```
+Column default verified on Neon: `label_verified integer DEFAULT 0` (set to `1` only on authorized verification).
 
-- **Current row count in Neon:** `0` (no sample row yet because live backend is not yet connected to Neon).
+Anonymized Neon row:
+```json
+{
+  "id": "MLF-7D0E8D9280",
+  "region_id": "prayagraj",
+  "edge_id": "E_10_rev",
+  "predicted_depth_m": 0.068,
+  "observed_depth_m": 0.32,
+  "vehicle_accessibility": "high_clearance_only",
+  "label_verified": 1,
+  "created_at": "2026-12-28T14:48:12.874774+00:00"
+}
+```
 
-## 7. Official Disaster Data Source Audit
-Evidence: live `GET https://rakshapath-backend-production.up.railway.app/ops/status` (2026-12-28T14:14:03Z) and `backend/raksh_path/sensors/adapters.py`:
+## 8. Railway Logs Check for `502` After Logout
+- At `14:41:06.610Z`, `POST /auth/logout` returned `200 OK` with **no Python traceback or exception**.
+- At `14:41:24.672Z` (18s later), Uvicorn logged a fresh container startup (`Loading cached graph for region 'prayagraj'...` → `Uvicorn running on http://0.0.0.0:8080` at `14:41:29.821Z`).
+- A similar silent restart occurred once mid-workflow around `14:44:58Z` before resuming cleanly. Likely cause: Railway container memory/infra restart during sustained synchronous cross-region Neon queries (`iad` ↔ `ap-southeast-1`). **Pending improvement:** add connection pooling (`psycopg_pool`) and/or move Railway region closer to `ap-southeast-1` if restarts recur.
 
-| Source ID | Status | Evidence |
-|---|---|---|
-| `open_meteo_weather` | **live** | `status: "connected"`, `is_live_verified: true`, synced `2026-12-28T14:13:17.61Z` |
-| `open_meteo_flood` | **live** | `status: "connected"`, `is_live_verified: true`, synced `2026-12-28T14:13:20.36Z` (`discharge_cumecs: 26.93`) |
-| `imd_radar` | **not integrated** | `status: "not_configured"` — missing `IMD_API_URL`, `IMD_API_KEY` |
-| `cwc_gauge` | **not integrated** | `status: "not_configured"` — missing `CWC_API_URL`, `CWC_API_KEY` |
-| `ndma_sachet` | **not integrated** | `status: "not_configured"` — missing `NDMA_SACHET_FEED_URL` |
-| `sentinel1_flood` | **not integrated** | `status: "not_configured"` — missing `SENTINEL1_API_URL`, `SENTINEL_HUB_TOKEN` |
-| `isro_bhuvan` | **not integrated** | `status: "not_configured"` — missing `BHUVAN_API_URL`, `BHUVAN_API_TOKEN` |
-| `google_flood_hub` | **not integrated** | `status: "not_configured"` — missing `GOOGLE_FLOOD_HUB_URL`, `GOOGLE_FLOOD_HUB_KEY` |
-| `incois_coastal` | **not integrated** | `status: "not_configured"` — missing `INCOIS_API_URL`, `INCOIS_API_KEY` |
-| `bro_mountain` | **not integrated** | `status: "not_configured"` — missing `BRO_ADVISORY_URL`, `BRO_API_KEY` |
-| `gsi_landslide` | **not integrated** | `status: "not_configured"` — missing `GSI_LANDSLIDE_URL`, `GSI_API_KEY` |
-| `gtfs_realtime` | **not integrated** | `status: "not_configured"` — missing `GTFS_RT_FEED_URL`, `GTFS_RT_API_KEY` |
-| `erss_112` | **mock (demonstration adapter)** | `status: "demonstration_adapter"`, `authorized_live_cad: false` |
-| `amb_108` | **mock (demonstration adapter)** | `status: "demonstration_adapter"`, `authorized_live_cad: false` |
-| `hospital_hmis` | **mock (demonstration adapter)** | `status: "demonstration_adapter"`, `authorized_live_cad: false` |
-| `ndma_gateway` | **mock (demonstration adapter)** | `status: "demonstration_adapter"`, `authorized_live_cad: false` |
-| `shelter_db` | **local DB only** | `status: "connected_local_db"` |
-
-## 8. Pending Actions Before Full Live Verification
-1. Switch Railway service `rakshapath-backend` source from `tanujthakur9027-stack/RakshaPath-` to `Di-vya1211/RakshaPath-` branch `feature/backend` (using `Dockerfile.backend`), OR redeploy a fresh service from `feature/backend`.
-2. Set Railway env vars: `DATABASE_URL` (Neon pooled URI), `RAKSHAPATH_JWT_SECRET`, and `FRONTEND_URL`.
-3. Re-run live checks on `/health/live`, `/health/ready` (confirm `database_backend: "neon_postgresql"`), auth flow, full E2E workflow trace, and populate 1 anonymized verified sample in `ml_feedback_samples`.
+## 9. Remaining Pending Items
+1. Set `FRONTEND_URL=https://rakshapath-divya.vercel.app` on Railway so CORS preflight returns `200 OK` with `access-control-allow-origin`.
+2. Switch `RAKSHAPATH_ENV=production` on Railway after integration testing (disables demo accounts and `/auth/token`).
+3. Open & review the PR from `feature/backend` to `develop` (0 conflicts). Do **not** merge until reviewed.
+4. Connect official disaster feeds (`IMD`, `CWC`, `NDMA`, `INCOIS`, `BRO`, `GSI`, `112/108 CAD`, `HMIS`) once agency credentials are approved.
