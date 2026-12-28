@@ -33,6 +33,8 @@ import { realtimeClient } from './api/realtimeClient';
 import { getDevicePosition, watchDevicePosition, classifyGpsQuality, subscribeGeolocationPermission } from './api/geolocation';
 import { CITY_PRESETS, NETWORK_NODES, VEHICLE_PROFILES } from './api/embeddedEngine';
 import { deriveUnitVehicleProfile, detectCityPreset, formatDisplayName, selectAlerts } from './api/reportUtils';
+import { t } from './api/i18n';
+import { classifyShareError, formatRemainingTime } from './api/sosShareStatus.mjs';
 
 const ALL_VIEWS = [
   'splash',
@@ -644,49 +646,69 @@ export default function App() {
   const opsRule = OPS_MODULES.find((m) => m.id === activeView);
   const isOpsRestricted = opsRule && !opsRule.roles.includes(userRole);
 
+  const [shareWarning, setShareWarning] = useState('');
+  const [shareLastSentAt, setShareLastSentAt] = useState(null);
+  const [shareExpiredNotice, setShareExpiredNotice] = useState(false);
+  const [shareClockMs, setShareClockMs] = useState(() => Date.now());
+
   // Sharing follows explicit consent, independently of the current screen.
   useEffect(() => {
     const { shareId, expires, revokeError } = activeTrip;
     if (!shareId || revokeError || !expires) return;
-    const timeout = setTimeout(() => setActiveTrip(prev =>
-      prev.shareId === shareId ? { ...prev, shareId: null, expires: null } : prev
-    ), Math.max(0, expires - Date.now()));
+    const tick = setInterval(() => setShareClockMs(Date.now()), 30000);
+    const timeout = setTimeout(() => {
+      setShareExpiredNotice(true);
+      setShareWarning('');
+      setShareLastSentAt(null);
+      setActiveTrip((prev) =>
+        prev.shareId === shareId ? { ...prev, shareId: null, expires: null, revokeError: null } : prev
+      );
+    }, Math.max(0, expires - Date.now()));
     let busy = false;
     const stop = watchDevicePosition(async ({ coords, timestamp }) => {
       if (busy || Date.now() >= expires || Date.now() - timestamp > 30000) return;
       busy = true;
       try {
-        await api.updateFamilyShare(shareId, {
+        const res = await api.updateFamilyShare(shareId, {
           lat: coords.latitude, lon: coords.longitude, accuracy_m: coords.accuracy, active: true
         });
-        setShareWarning('');
-      } catch {
-        setShareWarning('Sharing update failed. Check your connection.');
+        if (res?.success === false) {
+          setShareWarning(t(lang, 'share_update_failed'));
+        } else {
+          setShareLastSentAt(Date.now());
+          setShareWarning('');
+        }
+      } catch (err) {
+        const kind = classifyShareError(err, { isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true });
+        setShareWarning(kind === 'timeout' ? t(lang, 'share_update_timeout') : t(lang, 'share_update_failed'));
       } finally { busy = false; }
-    }, () => setShareWarning('Sharing paused. Check GPS permission.'));
-    return () => { clearTimeout(timeout); stop(); };
-  }, [activeTrip.shareId, activeTrip.expires, activeTrip.revokeError]);
-  const [shareWarning, setShareWarning] = useState('');
+    }, () => setShareWarning(t(lang, 'share_paused_gps')));
+    return () => { clearTimeout(timeout); clearInterval(tick); stop(); };
+  }, [activeTrip.shareId, activeTrip.expires, activeTrip.revokeError, lang]);
   const handleEndTrip = useCallback(async (shareOnly = false) => {
     if (activeTrip?.shareId) {
       try {
         const res = await api.revokeFamilyShare(activeTrip.shareId);
         if (!res?.revoked && !res?.success) {
-          setActiveTrip((prev) => ({ ...prev, active: false, revokeError: 'Could not confirm server-side stop. Please retry.' }));
-          return { ok: false, error: 'Could not confirm server-side stop.' };
+          const msg = t(lang, 'share_stop_failed');
+          setActiveTrip((prev) => ({ ...prev, active: false, revokeError: msg }));
+          return { ok: false, error: msg };
         }
       } catch {
-        setActiveTrip((prev) => ({ ...prev, active: false, revokeError: 'Network error stopping share link. Retry when online.' }));
-        return { ok: false, error: 'Network error stopping share link.' };
+        const msg = t(lang, 'share_stop_failed');
+        setActiveTrip((prev) => ({ ...prev, active: false, revokeError: msg }));
+        return { ok: false, error: msg };
       }
     }
     setShareWarning('');
+    setShareLastSentAt(null);
+    setShareExpiredNotice(false);
     setActiveTrip(prev => ({
       active: shareOnly && prev.active, startedAt: shareOnly ? prev.startedAt : null,
       shareId: null, expires: null, revokeError: null
     }));
     return { ok: true };
-  }, [activeTrip?.shareId]);
+  }, [activeTrip?.shareId, lang]);
 
   // 1. Splash Screen (~3 seconds -> Guest Home Map)
   if (showSplash) {
@@ -706,6 +728,7 @@ export default function App() {
     return (
       <FamilyShareViewer
         token={shareToken}
+        lang={lang}
         onBackHome={(sharedCoords) => {
           if (Array.isArray(sharedCoords) && sharedCoords.length >= 2) {
             setMapCenter(sharedCoords);
@@ -779,10 +802,43 @@ export default function App() {
         incidentsCount={selectAlerts({ incidents, district: selectedDistrict, operatingMode }).totalCount}
       />
 
-      {activeTrip.shareId && <div role="status" className="text-xs text-center p-2 bg-orange-50">
-        {activeTrip.revokeError || shareWarning || 'Family sharing enabled while this app is active.'}
-        <button className="font-bold underline ml-3" onClick={() => handleEndTrip(true)}>Stop sharing</button>
-      </div>}
+      {activeTrip.shareId && (
+        <div role="status" className="text-xs text-center p-2 bg-orange-50 border-b border-orange-200 flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
+          <span className={activeTrip.revokeError || shareWarning ? 'font-semibold text-red-700' : 'text-[#202124]'}>
+            {activeTrip.revokeError || shareWarning || t(lang, 'share_banner_active')}
+          </span>
+          {activeTrip.expires && (
+            <span className="text-[#737373]">
+              ({formatRemainingTime(activeTrip.expires, shareClockMs, lang)})
+            </span>
+          )}
+          <span className="text-[#737373]">
+            {shareLastSentAt
+              ? `${t(lang, 'share_last_sent')}: ${new Date(shareLastSentAt).toLocaleTimeString()}`
+              : t(lang, 'share_not_sent_yet')}
+          </span>
+          <button
+            type="button"
+            className="font-bold underline text-red-700"
+            onClick={() => handleEndTrip(true)}
+          >
+            {activeTrip.revokeError ? t(lang, 'share_retry_stop_btn') : t(lang, 'share_stop_btn')}
+          </button>
+          {(activeTrip.revokeError || shareWarning) && (
+            <a href="tel:112" className="font-bold text-red-700 underline">
+              {t(lang, 'share_call_112')}
+            </a>
+          )}
+        </div>
+      )}
+      {!activeTrip.shareId && shareExpiredNotice && (
+        <div role="status" className="text-xs text-center p-2 bg-amber-50 border-b border-amber-200 flex items-center justify-center gap-3">
+          <span className="font-semibold text-amber-900">{t(lang, 'share_expired_notice')}</span>
+          <button type="button" className="underline text-[#737373]" onClick={() => setShareExpiredNotice(false)}>
+            {t(lang, 'sos_close')}
+          </button>
+        </div>
+      )}
       {gpsBanner && activeView !== 'home' && (
         <div
           className={`px-4 py-1.5 text-xs font-semibold flex items-center justify-between border-b ${
@@ -920,12 +976,17 @@ export default function App() {
           onBackToHome={() => handleSelectView('home')}
           onOpenReport={() => setIsReportOpen(true)}
           activeTrip={activeTrip}
+          shareLastSentAt={shareLastSentAt}
+          shareWarning={shareWarning}
           onStartTrip={(shareId = null) =>
             setActiveTrip(prev => ({ ...prev, active: true, startedAt: new Date().toISOString(), shareId }))
           }
-          onUpdateTripShare={(shareId, expires) =>
-            setActiveTrip((prev) => ({ ...prev, shareId, expires, revokeError: null }))
-          }
+          onUpdateTripShare={(shareId, expires) => {
+            setShareExpiredNotice(false);
+            setShareLastSentAt(Date.now());
+            setShareWarning('');
+            setActiveTrip((prev) => ({ ...prev, shareId, expires, revokeError: null }));
+          }}
           onEndTrip={handleEndTrip}
         />
       )}

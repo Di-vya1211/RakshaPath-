@@ -50,6 +50,11 @@ import { buildDemoClosuresForRoute, formatDistanceAhead } from '../api/demoClosu
 import { VEHICLE_PROFILES } from '../api/embeddedEngine';
 import { deriveRouteStatus, filterFacilitiesNearRoute, getDisplayEta, getRouteState } from '../api/reportUtils';
 import { t } from '../api/i18n';
+import {
+  classifyShareError,
+  formatRemainingTime,
+  buildFamilyShareUrl,
+} from '../api/sosShareStatus.mjs';
 
 export default function RouteOutputView({
   lang = 'en',
@@ -76,6 +81,8 @@ export default function RouteOutputView({
   onBackToHome,
   onOpenReport,
   activeTrip = { active: false, shareId: null },
+  shareLastSentAt = null,
+  shareWarning = '',
   onStartTrip = () => {},
   planned,
   findingRoute,
@@ -102,6 +109,9 @@ export default function RouteOutputView({
   const [showDemoClosures, setShowDemoClosures] = useState(false);
   const [shareDurationMin, setShareDurationMin] = useState(60);
   const [shareStatusMsg, setShareStatusMsg] = useState('');
+  const [shareConsent, setShareConsent] = useState(false);
+  const [shareHasError, setShareHasError] = useState(false);
+  const [shareNowMs, setShareNowMs] = useState(() => Date.now());
   const stopWatchRef = useRef(null);
   const spokenAlertKeysRef = useRef(new Set());
   const offRouteCountRef = useRef(0);
@@ -524,12 +534,18 @@ export default function RouteOutputView({
   };
 
   const [link, setLink] = useState('');
+  useEffect(() => {
+    if (!activeTrip?.shareId) return;
+    const tick = setInterval(() => setShareNowMs(Date.now()), 30000);
+    return () => clearInterval(tick);
+  }, [activeTrip?.shareId]);
   const currentFix = async () => {
     try {
       const { pos } = await getDevicePosition();
       if (Date.now() - pos.timestamp <= 30000) return pos.coords;
     } catch { /* the user can retry */ }
-    setShareStatusMsg('A recent GPS fix is required. Retry with location enabled.');
+    setShareHasError(true);
+    setShareStatusMsg(t(lang, 'share_err_gps'));
     return null;
   };
   if (planned && findingRoute && !routeData) return (
@@ -1345,14 +1361,20 @@ export default function RouteOutputView({
 
         {/* Family Location Sharing & Voice Alerts (Hindi / English) */}
         <div className="p-3.5 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] space-y-3 text-xs">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <span className="font-bold text-[#202124] flex items-center gap-1.5">
-              <Share2 className="w-4 h-4 text-[#E87532]" /> Family Location Sharing
+              <Share2 className="w-4 h-4 text-[#E87532]" /> {t(lang, 'share_title')}
+              {operatingMode !== 'live' && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[9px] font-bold uppercase">
+                  DEMO
+                </span>
+              )}
             </span>
             <select
               value={shareDurationMin}
+              disabled={Boolean(activeTrip?.shareId)}
               onChange={(e) => setShareDurationMin(Number(e.target.value))}
-              className="bg-white border border-[#F0E5DD] rounded-lg px-2 py-0.5 text-[11px] font-semibold"
+              className="bg-white border border-[#F0E5DD] rounded-lg px-2 py-0.5 text-[11px] font-semibold disabled:opacity-60"
             >
               <option value={15}>15 min</option>
               <option value={30}>30 min</option>
@@ -1361,6 +1383,25 @@ export default function RouteOutputView({
               <option value={0} disabled={!isNavigating}>Until journey ends (max 4h)</option>
             </select>
           </div>
+
+          {operatingMode !== 'live' && (
+            <div role="note" className="p-2 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 font-semibold">
+              {t(lang, 'share_demo_notice')}
+            </div>
+          )}
+
+          {!activeTrip?.shareId && (
+            <label className="flex items-start gap-2 text-[11px] text-[#202124] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={shareConsent}
+                onChange={(e) => setShareConsent(e.target.checked)}
+                className="accent-[#F28C45] mt-0.5 shrink-0"
+              />
+              <span>{t(lang, 'share_consent_label')}</span>
+            </label>
+          )}
+
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
@@ -1372,25 +1413,46 @@ export default function RouteOutputView({
                 if (navigator.share) {
                   try {
                     await navigator.share({ title: 'RakshaPath Location', text });
-                    setShareStatusMsg('Shared one-time coordinates.');
+                    setShareHasError(false);
+                    setShareStatusMsg(t(lang, 'share_once_sheet_opened'));
                     return;
                   } catch (error) {
                     if (error.name === 'AbortError') return;
                   }
                 }
-                try { await navigator.clipboard.writeText(text); }
-                catch { setShareStatusMsg('Clipboard unavailable. Please retry.'); return; }
-                setShareStatusMsg('Copied one-time coordinates to clipboard.');
+                try {
+                  await navigator.clipboard.writeText(text);
+                  setShareHasError(false);
+                  setShareStatusMsg(t(lang, 'share_once_copied'));
+                } catch {
+                  setShareHasError(true);
+                  setShareStatusMsg(t(lang, 'share_once_copy_failed'));
+                }
               }}
               className="px-3 py-1.5 rounded-xl bg-white border border-[#F0E5DD] font-bold text-[11px]"
             >
-              Share Once
+              {t(lang, 'share_once_btn')}
             </button>
-            {link && activeTrip?.shareId && <input aria-label="Private sharing link" readOnly onFocus={e=>e.target.select()} value={link} className="w-full text-xs" />}
+
+            {link && activeTrip?.shareId && (
+              <input
+                aria-label="Private sharing link"
+                readOnly
+                onFocus={(e) => e.target.select()}
+                value={link}
+                className="w-full px-2 py-1 rounded-lg bg-white border border-[#F0E5DD] font-mono text-[11px]"
+              />
+            )}
+
             {!activeTrip?.shareId ? (
               <button
                 type="button"
+                disabled={!shareConsent}
                 onClick={async () => {
+                  if (!shareConsent) {
+                    setShareStatusMsg(t(lang, 'share_consent_required'));
+                    return;
+                  }
                   const fix = await currentFix();
                   if (!fix) return;
                   const pos = [fix.longitude, fix.latitude];
@@ -1401,21 +1463,38 @@ export default function RouteOutputView({
                       accuracy_m: fix.accuracy,
                       duration_minutes: shareDurationMin || 240,
                     });
-                    if (!res.share_id) throw new Error('Share unavailable');
-                    onUpdateTripShare(res.share_id, Date.parse(res.share?.expires_at || res.expires_at) || Date.now() + (shareDurationMin || 240) * 60000);
-                    const url = `${window.location.origin}/#/share/${res.share_id}`;
+                    if (!res?.share_id) throw new Error('Share unavailable');
+                    const expiresMs =
+                      Date.parse(res.share?.expires_at || res.expires_at) ||
+                      Date.now() + (shareDurationMin || 240) * 60000;
+                    onUpdateTripShare(res.share_id, expiresMs);
+                    setShareNowMs(Date.now());
+                    setShareHasError(false);
+                    const url = buildFamilyShareUrl(window.location.origin, res.share_id);
                     setLink(url);
                     try {
                       await navigator.clipboard.writeText(url);
-                      setShareStatusMsg('Private link copied. Anyone with this link can see updates until sharing ends.');
-                    } catch { setShareStatusMsg('Select and copy the private link above.'); }
-                  } catch {
-                    setShareStatusMsg('Could not create live share link while offline.');
+                      setShareStatusMsg(t(lang, 'share_link_copied'));
+                    } catch {
+                      setShareStatusMsg(t(lang, 'share_link_copy_manual'));
+                    }
+                  } catch (err) {
+                    const kind = classifyShareError(err, {
+                      isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+                    });
+                    setShareHasError(true);
+                    setShareStatusMsg(
+                      kind === 'offline'
+                        ? t(lang, 'share_err_offline')
+                        : kind === 'timeout'
+                        ? t(lang, 'share_err_timeout')
+                        : t(lang, 'share_err_server')
+                    );
                   }
                 }}
-                className="px-3 py-1.5 rounded-xl raksha-btn-primary font-bold text-[11px]"
+                className="px-3 py-1.5 rounded-xl raksha-btn-primary font-bold text-[11px] disabled:opacity-40"
               >
-                Share Live Trip
+                {t(lang, 'share_live_btn')}
               </button>
             ) : (
               <button
@@ -1423,18 +1502,64 @@ export default function RouteOutputView({
                 onClick={async () => {
                   const res = await onEndTrip(true);
                   if (res && res.ok === false) {
-                    setShareStatusMsg(res.error || 'Failed to stop sharing on server. Please retry.');
+                    setShareHasError(true);
+                    setShareStatusMsg(res.error || t(lang, 'share_stop_failed'));
                   } else {
-                    setShareStatusMsg('Live trip share stopped and link invalidated.');
+                    setShareHasError(false);
+                    setShareConsent(false);
+                    setLink('');
+                    setShareStatusMsg(t(lang, 'share_stopped_confirmed'));
                   }
                 }}
                 className="px-3 py-1.5 rounded-xl bg-red-600 text-white font-bold text-[11px]"
               >
-                Stop Sharing
+                {activeTrip.revokeError ? t(lang, 'share_retry_stop_btn') : t(lang, 'share_stop_btn')}
               </button>
             )}
           </div>
-          {shareStatusMsg && <div className="text-[11px] text-[#737373]">{shareStatusMsg}</div>}
+
+          {!activeTrip?.shareId && !shareConsent && (
+            <div className="text-[10px] text-[#737373]">{t(lang, 'share_consent_required')}</div>
+          )}
+
+          {activeTrip?.shareId && (
+            <div className="p-2.5 rounded-xl bg-white border border-[#F0E5DD] space-y-1 text-[11px]">
+              {activeTrip.expires && (
+                <div className="text-[#202124]">
+                  <b>{t(lang, 'share_expires_at')}:</b> {new Date(activeTrip.expires).toLocaleString()} ({formatRemainingTime(activeTrip.expires, shareNowMs, lang)})
+                </div>
+              )}
+              <div className={shareLastSentAt ? 'text-emerald-700 font-semibold' : 'text-amber-800 font-semibold'}>
+                {shareLastSentAt
+                  ? `${t(lang, 'share_last_sent')}: ${new Date(shareLastSentAt).toLocaleTimeString()}`
+                  : t(lang, 'share_not_sent_yet')}
+              </div>
+              {(activeTrip.revokeError || shareWarning) && (
+                <div role="alert" className="text-red-700 font-semibold">
+                  {activeTrip.revokeError || shareWarning}
+                </div>
+              )}
+            </div>
+          )}
+
+          {shareStatusMsg && (
+            <div
+              role={shareHasError ? 'alert' : 'status'}
+              className={`text-[11px] ${shareHasError ? 'text-red-700 font-semibold' : 'text-[#737373]'}`}
+            >
+              {shareStatusMsg}
+            </div>
+          )}
+
+          {(shareHasError || activeTrip?.revokeError || shareWarning) && (
+            <a
+              href="tel:112"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-600 text-white font-bold text-[11px]"
+            >
+              <PhoneCall className="w-3.5 h-3.5" />
+              <span>{t(lang, 'share_call_112')}</span>
+            </a>
+          )}
 
           <div className="pt-2 border-t border-[#F0E5DD] space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
