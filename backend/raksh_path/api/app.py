@@ -2199,8 +2199,11 @@ def verify_field_report_endpoint(
 
 
 @app.get("/reports/ml-feedback")
-def get_ml_feedback_endpoint(limit: int = Query(100, ge=1, le=500)):
-    return {"success": True, **list_ml_feedback(limit=limit)}
+def get_ml_feedback_endpoint(
+    limit: int = Query(100, ge=1, le=500),
+    training_only: bool = Query(False),
+):
+    return {"success": True, **list_ml_feedback(limit=limit, training_only=training_only)}
 
 
 @app.get("/reports/media/{filename}")

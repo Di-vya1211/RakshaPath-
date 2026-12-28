@@ -571,3 +571,109 @@ def test_second_citizen_cannot_access_other_citizens_photo_or_voice_note():
         assert client.get(f"/reports/media/{fname}", headers=c2_hdrs).status_code == 403
         assert client.get(f"/reports/media/{fname}", headers=owner_hdrs).status_code == 200
         assert client.get(f"/reports/media/{fname}", headers=disp_hdrs).status_code == 200
+
+
+def test_ml_training_exclusion_filters_test_simulated_and_unverified():
+    from raksh_path.core.reporting import is_training_eligible_sample
+
+    # 1. Real verified row -> eligible
+    assert is_training_eligible_sample(
+        {"id": "MLF-REAL-1", "report_id": "FREP-REAL-1", "label_verified": 1, "observed_depth_m": 0.4},
+        {"data_origin": "live", "reporter_id": "crew-01", "verified_by": "disp-01", "description": "Water on road"},
+    ) is True
+    # 2. TEST row even if marked label_verified=1 -> EXCLUDED
+    assert is_training_eligible_sample(
+        {"id": "MLF-T1", "report_id": "FREP-T1", "label_verified": 1, "observed_depth_m": 0.4},
+        {"data_origin": "live", "reporter_id": "TEST_CIT_01", "verified_by": "disp-01", "description": "Normal"},
+    ) is False
+    assert is_training_eligible_sample(
+        {"id": "MLF-T2", "report_id": "TEST-REP-1", "label_verified": 1, "observed_depth_m": 0.4},
+        {"data_origin": "live", "reporter_id": "crew-01", "verified_by": "disp-01", "description": "Normal"},
+    ) is False
+    assert is_training_eligible_sample(
+        {"id": "MLF-T3", "report_id": "FREP-T3", "label_verified": 1, "observed_depth_m": 0.4},
+        {"data_origin": "live", "reporter_id": "crew-01", "verified_by": "disp-01", "description": "TEST water check"},
+    ) is False
+    # 3. Simulated row even if label_verified=1 -> EXCLUDED
+    assert is_training_eligible_sample(
+        {"id": "MLF-SIM", "report_id": "FREP-SIM", "label_verified": 1, "observed_depth_m": 0.5},
+        {"data_origin": "simulation", "reporter_id": "crew-01", "verified_by": "disp-01", "description": "Flood scenario"},
+    ) is False
+    # 4. Unverified row -> EXCLUDED
+    assert is_training_eligible_sample(
+        {"id": "MLF-UNV", "report_id": "FREP-UNV", "label_verified": 0, "observed_depth_m": 0.5},
+        {"data_origin": "live", "reporter_id": "crew-01", "verified_by": "disp-01", "description": "Real"},
+    ) is False
+
+    # HTTP endpoint supports training_only=true and reports excluded_count
+    res = client.get("/reports/ml-feedback?training_only=true")
+    assert res.status_code == 200
+    body = res.json()
+    assert "training_eligible_count" in body and "excluded_count" in body
+
+
+def test_pilot_supervisor_retention_and_log_rotation(tmp_path):
+    from ml.pilot_supervisor import maintain_volume
+    import json
+
+    (tmp_path / "nh107_review.geojson").write_text("{}", encoding="utf-8")
+    # Create 6 snapshots; mark the OLDEST one as active in monitor_state.json to prove it is protected
+    names = [f"nh107_context_20261228T0{i}0000000000Z.json" for i in range(6)]
+    for n in names:
+        (tmp_path / n).write_text('{"ok":true}', encoding="utf-8")
+    (tmp_path / "monitor_state.json").write_text(json.dumps({"snapshot": names[0]}), encoding="utf-8")
+    # Oversized log file
+    (tmp_path / "monitor_history.jsonl").write_text("x" * 2048, encoding="utf-8")
+
+    out = maintain_volume(tmp_path, keep_snapshots=3, max_log_bytes=512)
+    assert (tmp_path / "nh107_review.geojson").exists()
+    assert (tmp_path / "monitor_state.json").exists()
+    assert (tmp_path / names[0]).exists()  # protected active/last-good snapshot
+    assert (tmp_path / names[-1]).exists()  # newest
+    assert (tmp_path / names[-2]).exists()  # 2nd newest
+    assert out["pruned"]["deleted"] == 2
+    assert out["rotated"] is True
+    assert (tmp_path / "monitor_history.jsonl.1").exists()
+    assert out["usage"]["fs_total_bytes"] > 0
+
+
+def test_pilot_supervisor_auto_restarts_killed_worker(tmp_path):
+    import os, signal, subprocess, sys, time
+
+    pid_file = tmp_path / "pids.txt"
+    dummy_worker = tmp_path / "dummy_worker.py"
+    dummy_worker.write_text(
+        f"import os, time\nwith open(r'{pid_file}', 'a') as f: f.write(f'{{os.getpid()}}\\n')\ntime.sleep(30)\n",
+        encoding="utf-8",
+    )
+    sup_script = tmp_path / "run_sup.py"
+    sup_script.write_text(
+        "import sys\nfrom pathlib import Path\nfrom ml.pilot_supervisor import run_supervisor\n"
+        f"run_supervisor(Path(r'{tmp_path}'), child_cmd=[sys.executable, r'{dummy_worker}'], initial_backoff=0.2, max_backoff=1.0, max_restarts=2)\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ, PYTHONPATH="backend")
+    sup = subprocess.Popen([sys.executable, str(sup_script)], env=env)
+    try:
+        # Wait for first child PID
+        deadline = time.monotonic() + 10
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        first_pid = int(pid_file.read_text().strip().splitlines()[0])
+        # Kill the worker process
+        os.kill(first_pid, signal.SIGTERM)
+        # Wait for supervisor to restart a second worker with a new PID
+        deadline = time.monotonic() + 10
+        pids = []
+        while time.monotonic() < deadline:
+            pids = [int(x) for x in pid_file.read_text().strip().splitlines() if x.strip()]
+            if len(pids) >= 2:
+                break
+            time.sleep(0.1)
+        assert len(pids) >= 2 and pids[1] != pids[0], f"Expected restarted worker PID, got {pids}"
+        # Kill second child so max_restarts=1 exits supervisor cleanly
+        os.kill(pids[1], signal.SIGTERM)
+        sup.wait(timeout=10)
+    finally:
+        if sup.poll() is None:
+            sup.terminate()
