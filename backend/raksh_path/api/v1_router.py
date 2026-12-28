@@ -447,11 +447,21 @@ def v1_workflow_transition(
 @v1_router.get("/workflow/reports/{report_id}/timeline")
 def v1_workflow_timeline(
     report_id: str,
-    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+    user: Dict[str, Any] = Depends(get_current_user),
 ):
+    from raksh_path.db.database import get_field_report_by_id
+    rep = get_field_report_by_id(report_id)
+    if not rep:
+        raise HTTPException(status_code=404, detail=f"Report '{report_id}' not found")
+    staff_roles = {
+        "field_crew", "dispatcher", "commander", "admin",
+        "transport_officer", "district_officer", "depot_manager", "gov_admin",
+        "company_admin", "safety_officer", "fleet_manager",
+    }
+    if user.get("role") not in staff_roles and rep.get("reporter_id") != user.get("sub"):
+        raise HTTPException(status_code=403, detail="Not authorized to view this report's timeline")
     try:
-        viewer_role = user.get("role") if user else None
-        return {"success": True, **get_report_timeline(report_id, viewer_role=viewer_role)}
+        return {"success": True, **get_report_timeline(report_id, viewer_role=user.get("role"))}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 

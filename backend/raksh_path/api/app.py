@@ -2165,15 +2165,17 @@ async def create_field_report(
     return {"success": True, "report": saved}
 
 
+_REPORT_STAFF_ROLES = {
+    "field_crew", "dispatcher", "commander", "admin",
+    "transport_officer", "district_officer", "depot_manager", "gov_admin",
+    "company_admin", "safety_officer", "fleet_manager",
+}
+
+
 def _sanitize_report_for_viewer(r: Dict[str, Any], user: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Masks other citizens' identity, client_report_id, and exact GPS for non-staff callers."""
-    staff_roles = {
-        "field_crew", "dispatcher", "commander", "admin",
-        "transport_officer", "district_officer", "depot_manager", "gov_admin",
-        "company_admin", "safety_officer", "fleet_manager",
-    }
+    """Masks other citizens' identity, description, media paths, client_report_id, and exact GPS."""
     role = user.get("role") if user else None
-    is_staff = bool(role in staff_roles)
+    is_staff = bool(role in _REPORT_STAFF_ROLES)
     is_owner = bool(user and user.get("sub") and r.get("reporter_id") == user.get("sub"))
     item = dict(r)
     if not is_staff and not is_owner:
@@ -2184,6 +2186,10 @@ def _sanitize_report_for_viewer(r: Dict[str, Any], user: Optional[Dict[str, Any]
         item["gps_precision"] = "area_masked"
         item["reporter_id"] = "redacted"
         item["reporter_callsign"] = "Citizen"
+        item["description"] = None
+        item["photo_path"] = None
+        item["voice_note_path"] = None
+        item["verification_notes"] = None
         item.pop("client_report_id", None)
     return item
 
@@ -2236,10 +2242,25 @@ def get_ml_feedback_endpoint(limit: int = Query(100, ge=1, le=500)):
 
 
 @app.get("/reports/media/{filename}")
-def get_uploaded_media(filename: str):
-    safe_path = (UPLOAD_DIR / Path(filename).name).resolve()
+def get_uploaded_media(
+    filename: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    safe_name = Path(filename).name
+    safe_path = (UPLOAD_DIR / safe_name).resolve()
     if UPLOAD_DIR.resolve() not in safe_path.parents or not safe_path.exists():
         raise HTTPException(status_code=404, detail="Media file not found")
+    role = user.get("role")
+    if role not in _REPORT_STAFF_ROLES:
+        # Non-staff citizens may only fetch media attached to their own report
+        rel = f"uploads/{safe_name}"
+        owns_media = any(
+            r.get("reporter_id") == user.get("sub")
+            and (r.get("photo_path") == rel or r.get("voice_note_path") == rel)
+            for r in list_reports(limit=500)
+        )
+        if not owns_media:
+            raise HTTPException(status_code=403, detail="Not authorized to access this media file")
     return FileResponse(safe_path)
 
 

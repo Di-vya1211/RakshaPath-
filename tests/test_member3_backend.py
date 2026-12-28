@@ -415,12 +415,16 @@ def test_reports_privacy_redaction_and_cors():
     assert created.status_code == 200
     rep_id = created.json()["id"]
 
-    # Another citizen sees redacted identity & area-masked coordinates
+    # Another citizen sees redacted identity, description, media & area-masked coordinates
     pub_res = client.get("/reports?region_id=prayagraj&limit=500", headers=other_hdrs)
     assert pub_res.status_code == 200
     match = next(r for r in pub_res.json()["reports"] if r["id"] == rep_id)
     assert match["reporter_id"] == "redacted"
     assert match["reporter_callsign"] == "Citizen"
+    assert match["description"] is None
+    assert match["photo_path"] is None
+    assert match["voice_note_path"] is None
+    assert match["verification_notes"] is None
     assert "client_report_id" not in match
     assert match["gps_precision"] == "area_masked"
 
@@ -428,7 +432,18 @@ def test_reports_privacy_redaction_and_cors():
     assert field_res.status_code == 200
     fmatch = next(r for r in field_res.json()["reports"] if r["id"] == rep_id)
     assert fmatch["reporter_id"] == "redacted"
+    assert fmatch["description"] is None
+    assert fmatch["photo_path"] is None
+    assert fmatch["voice_note_path"] is None
     assert fmatch["gps_precision"] == "area_masked"
+
+    # Timeline requires auth and denies other citizens
+    assert client.get(f"/api/v1/workflow/reports/{rep_id}/timeline").status_code == 401
+    assert client.get(f"/api/v1/workflow/reports/{rep_id}/timeline", headers=other_hdrs).status_code == 403
+    assert client.get(f"/api/v1/workflow/reports/{rep_id}/timeline", headers=owner_hdrs).status_code == 200
+
+    # Media endpoint requires auth
+    assert client.get("/reports/media/nonexistent.jpg").status_code == 401
 
     # CORS allows localhost:5173 and does not reflect arbitrary origin
     ok_cors = client.options(
@@ -441,3 +456,40 @@ def test_reports_privacy_redaction_and_cors():
         headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"},
     )
     assert bad_cors.headers.get("access-control-allow-origin") is None
+
+
+def test_ml_feedback_label_verified_defaults_zero_and_requires_authorized_role():
+    from raksh_path.db.database import save_ml_feedback_sample, get_ml_feedback_samples
+    from raksh_path.core.reporting import verify_field_report
+
+    # Default omitted label_verified -> 0
+    sid = f"MLF-TEST-{uuid.uuid4().hex[:6]}"
+    save_ml_feedback_sample({
+        "id": sid,
+        "report_id": "FREP-DEFAULT-CHECK",
+        "region_id": "prayagraj",
+        "observed_depth_m": 0.25,
+    })
+    row = next(s for s in get_ml_feedback_samples(limit=50) if s["id"] == sid)
+    assert row["label_verified"] == 0
+
+    # Unauthorized verifier role keeps label_verified=0
+    crew_hdrs, _ = _auth_headers("crew-amb-01", "field_crew")
+    r1 = client.post(
+        "/reports/field",
+        headers=crew_hdrs,
+        data={"region_id": "prayagraj", "report_type": "hazard", "hazard_type": "flooded_road", "lat": "25.4358", "lon": "81.8463", "water_depth_cm": "30"},
+    ).json()["report"]["id"]
+    verify_field_report(r1, "verified", "cit-01", "citizen", "unauthorized")
+    s1 = next(s for s in get_ml_feedback_samples(limit=50) if s["report_id"] == r1)
+    assert s1["label_verified"] == 0
+
+    # Authorized dispatcher sets label_verified=1
+    r2 = client.post(
+        "/reports/field",
+        headers=crew_hdrs,
+        data={"region_id": "prayagraj", "report_type": "hazard", "hazard_type": "flooded_road", "lat": "25.4358", "lon": "81.8463", "water_depth_cm": "35"},
+    ).json()["report"]["id"]
+    verify_field_report(r2, "verified", "disp-01", "dispatcher", "confirmed")
+    s2 = next(s for s in get_ml_feedback_samples(limit=50) if s["report_id"] == r2)
+    assert s2["label_verified"] == 1

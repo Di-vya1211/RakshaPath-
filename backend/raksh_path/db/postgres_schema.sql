@@ -158,7 +158,7 @@ CREATE TABLE IF NOT EXISTS ml_feedback_samples (
     predicted_depth_m DOUBLE PRECISION,
     observed_depth_m DOUBLE PRECISION,
     vehicle_accessibility TEXT,
-    label_verified INTEGER DEFAULT 1,
+    label_verified INTEGER DEFAULT 0,
     created_at TEXT NOT NULL
 );
 

@@ -308,7 +308,7 @@ def init_db() -> None:
             predicted_depth_m REAL,
             observed_depth_m REAL,
             vehicle_accessibility TEXT,
-            label_verified INTEGER DEFAULT 1,
+            label_verified INTEGER DEFAULT 0,
             created_at TEXT NOT NULL
         )
     """)
@@ -991,7 +991,7 @@ def save_ml_feedback_sample(sample: Dict[str, Any]) -> None:
         sample.get("predicted_depth_m"),
         sample.get("observed_depth_m"),
         sample.get("vehicle_accessibility"),
-        1 if sample.get("label_verified", True) else 0,
+        1 if sample.get("label_verified", False) else 0,
         sample.get("created_at", _utc_now()),
     ))
     conn.commit()

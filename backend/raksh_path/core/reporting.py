@@ -326,6 +326,8 @@ def verify_field_report(
                 if existing.get("water_depth_cm") is not None
                 else None
             )
+            authorized_verifiers = {"dispatcher", "commander", "admin", "district_officer", "gov_admin"}
+            is_authorized_verified = new_status == "verified" and str(verifier_role or "").lower() in authorized_verifiers
             save_ml_feedback_sample({
                 "report_id": report_id,
                 "region_id": region_id,
@@ -333,7 +335,7 @@ def verify_field_report(
                 "predicted_depth_m": predicted_depth_m,
                 "observed_depth_m": observed_m,
                 "vehicle_accessibility": existing.get("vehicle_accessibility"),
-                "label_verified": True,
+                "label_verified": is_authorized_verified,
             })
             ml_sample_recorded = True
 
