@@ -954,7 +954,8 @@ async def websocket_endpoint(
                 if pong:
                     await websocket.send_json(pong)
             elif msg_type == "subscribe_region":
-                conn.region_id = raw.get("region_id")
+                if not conn.authenticated or conn.role in ("citizen", "driver", "admin", "gov_admin"):
+                    conn.region_id = raw.get("region_id")
     except WebSocketDisconnect:
         ws_manager.disconnect(conn.connection_id)
     except Exception:
@@ -2090,6 +2091,8 @@ async def create_field_report(
     user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ):
     enforce_rate_limit(request, scope="field_report", limit=40)
+    if not user and report_type != "citizen_observation":
+        raise HTTPException(status_code=401, detail="Authentication required to submit crew reports")
     if user and report_type != "citizen_observation" and user.get("role") not in ("field_crew", "dispatcher", "commander", "admin"):
         raise HTTPException(status_code=403, detail="Only field crews or command staff can submit crew reports")
 
@@ -2101,28 +2104,31 @@ async def create_field_report(
     photo_path = await validate_and_save_upload(photo, kind="photo") if photo else None
     voice_path = await validate_and_save_upload(voice_note, kind="audio") if voice_note else None
 
-    saved = submit_field_report(
-        region_id=region_id,
-        reporter_id=user["sub"] if user else reporter_callsign,
-        reporter_callsign=reporter_callsign,
-        reporter_role=user["role"] if user else "field_crew",
-        report_type=report_type,
-        hazard_type=hazard_type,
-        u_node=u_node,
-        v_node=v_node,
-        lat=lat,
-        lon=lon,
-        water_depth_cm=water_depth_cm,
-        vehicle_accessibility=vehicle_accessibility,
-        severity=severity,
-        description=description,
-        photo_path=photo_path,
-        voice_note_path=voice_path,
-        client_report_id=client_report_id,
-        reported_at=reported_at,
-        create_linked_incident=True,
-        data_origin="live",
-    )
+    try:
+        saved = submit_field_report(
+            region_id=region_id,
+            reporter_id=user["sub"] if user else "guest-anon",
+            reporter_callsign=reporter_callsign if user else "GUEST",
+            reporter_role=user["role"] if user else "citizen",
+            report_type=report_type,
+            hazard_type=hazard_type,
+            u_node=u_node,
+            v_node=v_node,
+            lat=lat,
+            lon=lon,
+            water_depth_cm=water_depth_cm,
+            vehicle_accessibility=vehicle_accessibility,
+            severity=severity,
+            description=description,
+            photo_path=photo_path,
+            voice_note_path=voice_path,
+            client_report_id=client_report_id,
+            reported_at=reported_at,
+            create_linked_incident=True,
+            data_origin="live",
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     return {"success": True, "report": saved}
 
 
@@ -2180,7 +2186,10 @@ def verify_field_report_endpoint(
             verifier_role=user["role"],
             notes=req.notes,
             verified_water_depth_cm=req.verified_water_depth_cm,
+            verifier_region_id=user.get("jurisdiction_id"),
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -2202,6 +2211,7 @@ def verify_field_report_endpoint(
 def get_ml_feedback_endpoint(
     limit: int = Query(100, ge=1, le=500),
     training_only: bool = Query(False),
+    user: Dict[str, Any] = Depends(require_roles("dispatcher", "commander", "admin")),
 ):
     return {"success": True, **list_ml_feedback(limit=limit, training_only=training_only)}
 
@@ -2327,24 +2337,27 @@ def create_traveller_report(
     lon = payload.get("lon")
     if lat is None or lon is None:
         raise HTTPException(status_code=400, detail="lat and lon are required")
-    res = submit_field_report(
-        reporter_id=user["sub"] if user else "guest-anon",
-        reporter_role=user["role"] if user else "citizen",
-        region_id=region_id,
-        reporter_callsign=user["sub"] if user else (payload.get("reporter_callsign") or "GUEST"),
-        report_type=payload.get("report_type") or "citizen_observation",
-        hazard_type=payload.get("hazard_type") or "waterlogging",
-        u_node=payload.get("u_node"),
-        v_node=payload.get("v_node"),
-        lat=float(lat),
-        lon=float(lon),
-        water_depth_cm=float(payload["water_depth_cm"]) if payload.get("water_depth_cm") is not None else None,
-        vehicle_accessibility=payload.get("vehicle_accessibility") or "caution",
-        severity=int(payload.get("severity") or 3),
-        description=str(payload.get("description") or ""),
-        client_report_id=payload.get("client_report_id"),
-        reported_at=payload.get("reported_at"),
-    )
+    try:
+        res = submit_field_report(
+            reporter_id=user["sub"] if user else "guest-anon",
+            reporter_role=user["role"] if user else "citizen",
+            region_id=region_id,
+            reporter_callsign=user["sub"] if user else (payload.get("reporter_callsign") or "GUEST"),
+            report_type=payload.get("report_type") or "citizen_observation",
+            hazard_type=payload.get("hazard_type") or "waterlogging",
+            u_node=payload.get("u_node"),
+            v_node=payload.get("v_node"),
+            lat=float(lat),
+            lon=float(lon),
+            water_depth_cm=float(payload["water_depth_cm"]) if payload.get("water_depth_cm") is not None else None,
+            vehicle_accessibility=payload.get("vehicle_accessibility") or "high_clearance_only",
+            severity=int(payload.get("severity") or 3),
+            description=str(payload.get("description") or ""),
+            client_report_id=payload.get("client_report_id"),
+            reported_at=payload.get("reported_at"),
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     rep = res if isinstance(res, dict) else {}
     return {
         "success": True,
@@ -2387,8 +2400,11 @@ def patch_verify_report(
             verifier_id=user["sub"],
             verifier_role=user["role"],
             notes=notes,
+            verifier_region_id=user.get("jurisdiction_id"),
         )
         return {"success": True, **res}
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

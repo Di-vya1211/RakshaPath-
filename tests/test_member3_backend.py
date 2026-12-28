@@ -66,7 +66,10 @@ def test_13_roles_matrix_and_websocket_coverage():
     assert ALL_13_ROLES == expected
     assert "workflow.transitioned" in EVENT_ROLE_MATRIX
     assert "notification.created" in EVENT_ROLE_MATRIX
-    assert EVENT_ROLE_MATRIX["workflow.transitioned"] == expected
+    # Private workflow/notification events must NOT broadcast to ALL_13_ROLES
+    assert "citizen" not in EVENT_ROLE_MATRIX["workflow.transitioned"]
+    assert "driver" not in EVENT_ROLE_MATRIX["workflow.transitioned"]
+    assert EVENT_ROLE_MATRIX["notification.created"] == set()
 
 
 def test_token_revocation_persisted_in_sqlite():
@@ -156,6 +159,8 @@ def test_standard_reporting_workflow_and_notifications():
     )
     assert rep_res.status_code == 200
     report_id = rep_res.json()["report"]["id"]
+    assigned_crew_id = rep_res.json()["report"]["assigned_to_user_id"]
+    assigned_crew_hdrs, _ = _auth_headers(assigned_crew_id, "field_crew", jur_id="prayagraj")
 
     # Wrong role cannot transition Reported -> Assigned
     bad = client.post(
@@ -167,26 +172,28 @@ def test_standard_reporting_workflow_and_notifications():
 
     # Full standard chain: Reported -> Assigned -> Accepted -> Arrived -> Field verified -> Dispatch verified -> Approved -> Work completed -> Resolved
     steps = [
-        (crew_hdrs, "Assigned", None),
-        (crew_hdrs, "Accepted", None),
-        (crew_hdrs, "Arrived", None),
-        (crew_hdrs, "Field verified", "Measured 45cm depth"),
-        (disp_hdrs, "Dispatch verified", "Confirmed via control room"),
-        (cmd_hdrs, "Approved", "Cleared for crew response"),
-        (crew_hdrs, "Work completed", "Drainage cleared and cones placed"),
-        (adm_hdrs, "Resolved", "Verified closed"),
+        (assigned_crew_hdrs, "Assigned", None, None),
+        (assigned_crew_hdrs, "Accepted", None, None),
+        (assigned_crew_hdrs, "Arrived", None, None),
+        (assigned_crew_hdrs, "Field verified", "Measured 45cm depth", None),
+        (disp_hdrs, "Dispatch verified", "Confirmed via control room", None),
+        (cmd_hdrs, "Approved", "Cleared for crew response", None),
+        (assigned_crew_hdrs, "Work completed", "Drainage cleared and cones placed", "uploads/photo_evidence.png"),
+        (adm_hdrs, "Resolved", "Verified closed", None),
     ]
     # Note required check on Field verified
     no_note = client.post(
         f"/api/v1/workflow/reports/{report_id}/transition",
-        headers=crew_hdrs,
+        headers=assigned_crew_hdrs,
         json={"next_stage": "Assigned"},
     )
     assert no_note.status_code == 200
-    for hdrs, stage, note in steps[1:]:
+    for hdrs, stage, note, ev_ref in steps[1:]:
         body = {"next_stage": stage}
         if note:
             body["note"] = note
+        if ev_ref:
+            body["evidence_ref"] = ev_ref
         r = client.post(f"/api/v1/workflow/reports/{report_id}/transition", headers=hdrs, json=body)
         assert r.status_code == 200, f"Failed at {stage}: {r.text}"
         assert r.json()["report"]["workflow_stage"] == stage
@@ -208,6 +215,26 @@ def test_standard_reporting_workflow_and_notifications():
 
 
 def test_fleet_and_bus_workflow_tracks():
+    from raksh_path.core.security import hash_password, save_user_record
+    for uid, role in [
+        ("saf-01", "safety_officer"),
+        ("flt-01", "fleet_manager"),
+        ("trn-01", "transport_officer"),
+        ("dst-01", "district_officer"),
+        ("dep-01", "depot_manager"),
+        ("gov-01", "gov_admin"),
+    ]:
+        save_user_record({
+            "user_id": uid,
+            "display_name": f"TEST {role}",
+            "roles": [role],
+            "jurisdiction_id": "prayagraj",
+            "status": "active",
+            "is_demo": True,
+            "id_verification_status": "verified",
+            "password_hash": hash_password("TestPass123!"),
+        })
+
     crew_hdrs, _ = _auth_headers("crew-amb-01", "field_crew")
     disp_hdrs, _ = _auth_headers("disp-ems-01", "dispatcher")
     cmd_hdrs, _ = _auth_headers("cmd-ndrf-01", "commander")
@@ -219,16 +246,18 @@ def test_fleet_and_bus_workflow_tracks():
     gov_hdrs, _ = _auth_headers("gov-01", "gov_admin")
 
     # Fleet track
-    f_rep = client.post(
+    f_resp = client.post(
         "/reports/field",
         headers=crew_hdrs,
         data={"region_id": "prayagraj", "report_type": "fleet", "hazard_type": "damaged_road", "lat": "25.44", "lon": "81.85", "severity": "2"},
-    ).json()["report"]["id"]
+    ).json()["report"]
+    f_rep = f_resp["id"]
+    f_crew_hdrs, _ = _auth_headers(f_resp["assigned_to_user_id"], "field_crew")
     for hdrs, st, note in [
-        (crew_hdrs, "Assigned", None),
-        (crew_hdrs, "Accepted", None),
-        (crew_hdrs, "Arrived", None),
-        (crew_hdrs, "Field verified", "OK"),
+        (f_crew_hdrs, "Assigned", None),
+        (f_crew_hdrs, "Accepted", None),
+        (f_crew_hdrs, "Arrived", None),
+        (f_crew_hdrs, "Field verified", "OK"),
         (disp_hdrs, "Dispatch verified", "OK"),
         (cmd_hdrs, "Safety review", "Route to safety"),
         (safety_hdrs, "Safety cleared", "Safe for fleet"),
@@ -238,25 +267,30 @@ def test_fleet_and_bus_workflow_tracks():
         assert r.status_code == 200, f"Fleet step {st} failed: {r.text}"
 
     # Bus track
-    b_rep = client.post(
+    b_resp = client.post(
         "/reports/field",
         headers=crew_hdrs,
         data={"region_id": "prayagraj", "report_type": "bus", "hazard_type": "flooded_road", "lat": "25.43", "lon": "81.84", "severity": "3"},
-    ).json()["report"]["id"]
+    ).json()["report"]
+    b_rep = b_resp["id"]
+    b_crew_hdrs, _ = _auth_headers(b_resp["assigned_to_user_id"], "field_crew")
     for hdrs, st, note in [
-        (crew_hdrs, "Assigned", None),
-        (crew_hdrs, "Accepted", None),
-        (crew_hdrs, "Arrived", None),
-        (crew_hdrs, "Field verified", "OK"),
+        (b_crew_hdrs, "Assigned", None),
+        (b_crew_hdrs, "Accepted", None),
+        (b_crew_hdrs, "Arrived", None),
+        (b_crew_hdrs, "Field verified", "OK"),
         (disp_hdrs, "Dispatch verified", "OK"),
         (cmd_hdrs, "Diversion requested", "Bus reroute needed"),
         (trn_hdrs, "Proposed", "Route 14 diversion proposed"),
         (dst_hdrs, "Authorized", "District authorized"),
         (dep_hdrs, "Diverted", "Depot buses diverted"),
-        (crew_hdrs, "Reopen service", "Road cleared"),
+        (b_crew_hdrs, "Reopen service", "Road cleared"),
         (gov_hdrs, "Resolved", "Service restored"),
     ]:
-        r = client.post(f"/api/v1/workflow/reports/{b_rep}/transition", headers=hdrs, json={"next_stage": st, "note": note or ""})
+        body = {"next_stage": st, "note": note or ""}
+        if st == "Reopen service":
+            body["evidence_ref"] = "uploads/bus_reopen_proof.png"
+        r = client.post(f"/api/v1/workflow/reports/{b_rep}/transition", headers=hdrs, json=body)
         assert r.status_code == 200, f"Bus step {st} failed: {r.text}"
 
 
@@ -474,22 +508,50 @@ def test_ml_feedback_label_verified_defaults_zero_and_requires_authorized_role()
     assert row["label_verified"] == 0
 
     # Unauthorized verifier role keeps label_verified=0
+    from raksh_path.core.security import hash_password, save_user_record
+    for uid, role in [
+        ("saf-01", "safety_officer"),
+        ("flt-01", "fleet_manager"),
+        ("trn-01", "transport_officer"),
+        ("dst-01", "district_officer"),
+        ("dep-01", "depot_manager"),
+        ("gov-01", "gov_admin"),
+    ]:
+        save_user_record({
+            "user_id": uid,
+            "display_name": f"TEST {role}",
+            "roles": [role],
+            "jurisdiction_id": "prayagraj",
+            "status": "active",
+            "is_demo": True,
+            "id_verification_status": "verified",
+            "password_hash": hash_password("TestPass123!"),
+        })
+
     crew_hdrs, _ = _auth_headers("crew-amb-01", "field_crew")
-    r1 = client.post(
+    r1_resp = client.post(
         "/reports/field",
         headers=crew_hdrs,
         data={"region_id": "prayagraj", "report_type": "hazard", "hazard_type": "flooded_road", "lat": "25.4358", "lon": "81.8463", "water_depth_cm": "30"},
-    ).json()["report"]["id"]
+    ).json()["report"]
+    r1 = r1_resp["id"]
+    r1_crew_hdrs, _ = _auth_headers(r1_resp["assigned_to_user_id"], "field_crew")
+    for st, note in [("Assigned", None), ("Accepted", None), ("Arrived", None), ("Field verified", "Site reached")]:
+        assert client.post(f"/api/v1/workflow/reports/{r1}/transition", headers=r1_crew_hdrs, json={"next_stage": st, "note": note or ""}).status_code == 200
     verify_field_report(r1, "verified", "cit-01", "citizen", "unauthorized")
     s1 = next(s for s in get_ml_feedback_samples(limit=50) if s["report_id"] == r1)
     assert s1["label_verified"] == 0
 
     # Authorized dispatcher sets label_verified=1
-    r2 = client.post(
+    r2_resp = client.post(
         "/reports/field",
         headers=crew_hdrs,
         data={"region_id": "prayagraj", "report_type": "hazard", "hazard_type": "flooded_road", "lat": "25.4358", "lon": "81.8463", "water_depth_cm": "35"},
-    ).json()["report"]["id"]
+    ).json()["report"]
+    r2 = r2_resp["id"]
+    r2_crew_hdrs, _ = _auth_headers(r2_resp["assigned_to_user_id"], "field_crew")
+    for st, note in [("Assigned", None), ("Accepted", None), ("Arrived", None), ("Field verified", "Site reached")]:
+        assert client.post(f"/api/v1/workflow/reports/{r2}/transition", headers=r2_crew_hdrs, json={"next_stage": st, "note": note or ""}).status_code == 200
     verify_field_report(r2, "verified", "disp-01", "dispatcher", "confirmed")
     s2 = next(s for s in get_ml_feedback_samples(limit=50) if s["report_id"] == r2)
     assert s2["label_verified"] == 1
@@ -498,11 +560,15 @@ def test_ml_feedback_label_verified_defaults_zero_and_requires_authorized_role()
     # Citizen-entered depth without authorized measurement -> NULL and label_verified=0
     cit_hdrs, _ = _auth_headers("cit-depth-01", "citizen")
     disp_hdrs, _ = _auth_headers("disp-depth-01", "dispatcher")
-    r3 = client.post(
+    r3_resp = client.post(
         "/reports",
         headers=cit_hdrs,
         json={"region_id": "prayagraj", "hazard_type": "flooded_road", "lat": 25.4358, "lon": 81.8463, "water_depth_cm": 32},
-    ).json()["id"]
+    ).json()
+    r3 = r3_resp["id"]
+    r3_crew_hdrs, _ = _auth_headers(r3_resp["report"]["assigned_to_user_id"], "field_crew")
+    for st, note in [("Assigned", None), ("Accepted", None), ("Arrived", None), ("Field verified", "Site reached")]:
+        assert client.post(f"/api/v1/workflow/reports/{r3}/transition", headers=r3_crew_hdrs, json={"next_stage": st, "note": note or ""}).status_code == 200
     verify_field_report(r3, "verified", "disp-01", "dispatcher", "no measurement yet")
     s3 = next(s for s in get_ml_feedback_samples(limit=50) if s["report_id"] == r3)
     assert s3["observed_depth_m"] is None
@@ -576,37 +642,46 @@ def test_second_citizen_cannot_access_other_citizens_photo_or_voice_note():
 def test_ml_training_exclusion_filters_test_simulated_and_unverified():
     from raksh_path.core.reporting import is_training_eligible_sample
 
-    # 1. Real verified row -> eligible
+    # 1. Real verified live row -> eligible
     assert is_training_eligible_sample(
-        {"id": "MLF-REAL-1", "report_id": "FREP-REAL-1", "label_verified": 1, "observed_depth_m": 0.4},
+        {"id": "MLF-REAL-1", "report_id": "FREP-REAL-1", "label_verified": 1, "observed_depth_m": 0.4, "data_origin": "live", "is_test": 0, "verified_by": "disp-01"},
         {"data_origin": "live", "reporter_id": "crew-01", "verified_by": "disp-01", "description": "Water on road"},
     ) is True
-    # 2. TEST row even if marked label_verified=1 -> EXCLUDED
+    # 2. Unknown data_origin (default) -> EXCLUDED
     assert is_training_eligible_sample(
-        {"id": "MLF-T1", "report_id": "FREP-T1", "label_verified": 1, "observed_depth_m": 0.4},
+        {"id": "MLF-UNK-1", "report_id": "FREP-UNK-1", "label_verified": 1, "observed_depth_m": 0.4, "data_origin": "unknown", "is_test": 0},
+        {"data_origin": "live", "reporter_id": "crew-01", "verified_by": "disp-01", "description": "Water on road"},
+    ) is False
+    # 3. TEST row even if marked label_verified=1 -> EXCLUDED
+    assert is_training_eligible_sample(
+        {"id": "MLF-T1", "report_id": "FREP-T1", "label_verified": 1, "observed_depth_m": 0.4, "data_origin": "live", "is_test": 0},
         {"data_origin": "live", "reporter_id": "TEST_CIT_01", "verified_by": "disp-01", "description": "Normal"},
     ) is False
     assert is_training_eligible_sample(
-        {"id": "MLF-T2", "report_id": "TEST-REP-1", "label_verified": 1, "observed_depth_m": 0.4},
+        {"id": "MLF-T2", "report_id": "TEST-REP-1", "label_verified": 1, "observed_depth_m": 0.4, "data_origin": "live", "is_test": 0},
         {"data_origin": "live", "reporter_id": "crew-01", "verified_by": "disp-01", "description": "Normal"},
     ) is False
     assert is_training_eligible_sample(
-        {"id": "MLF-T3", "report_id": "FREP-T3", "label_verified": 1, "observed_depth_m": 0.4},
-        {"data_origin": "live", "reporter_id": "crew-01", "verified_by": "disp-01", "description": "TEST water check"},
+        {"id": "MLF-T3", "report_id": "FREP-T3", "label_verified": 1, "observed_depth_m": 0.4, "data_origin": "live", "is_test": 1},
+        {"data_origin": "live", "reporter_id": "crew-01", "verified_by": "disp-01", "description": "Normal"},
     ) is False
-    # 3. Simulated row even if label_verified=1 -> EXCLUDED
+    # 4. Simulated row even if label_verified=1 -> EXCLUDED
     assert is_training_eligible_sample(
-        {"id": "MLF-SIM", "report_id": "FREP-SIM", "label_verified": 1, "observed_depth_m": 0.5},
+        {"id": "MLF-SIM", "report_id": "FREP-SIM", "label_verified": 1, "observed_depth_m": 0.5, "data_origin": "simulation", "is_test": 0},
         {"data_origin": "simulation", "reporter_id": "crew-01", "verified_by": "disp-01", "description": "Flood scenario"},
     ) is False
-    # 4. Unverified row -> EXCLUDED
+    # 5. Unverified row -> EXCLUDED
     assert is_training_eligible_sample(
-        {"id": "MLF-UNV", "report_id": "FREP-UNV", "label_verified": 0, "observed_depth_m": 0.5},
+        {"id": "MLF-UNV", "report_id": "FREP-UNV", "label_verified": 0, "observed_depth_m": 0.5, "data_origin": "live", "is_test": 0},
         {"data_origin": "live", "reporter_id": "crew-01", "verified_by": "disp-01", "description": "Real"},
     ) is False
 
-    # HTTP endpoint supports training_only=true and reports excluded_count
-    res = client.get("/reports/ml-feedback?training_only=true")
+    # HTTP endpoint rejects anonymous (401) and citizen (403); allows dispatcher (200)
+    cit_hdrs, _ = _auth_headers("cit-ml-deny", "citizen")
+    disp_hdrs, _ = _auth_headers("disp-ml-allow", "dispatcher")
+    assert client.get("/reports/ml-feedback").status_code == 401
+    assert client.get("/reports/ml-feedback", headers=cit_hdrs).status_code == 403
+    res = client.get("/reports/ml-feedback?training_only=true", headers=disp_hdrs)
     assert res.status_code == 200
     body = res.json()
     assert "training_eligible_count" in body and "excluded_count" in body

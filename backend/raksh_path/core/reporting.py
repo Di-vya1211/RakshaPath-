@@ -159,13 +159,12 @@ def submit_field_report(
     saved = save_field_report(report)
     saved["verification_checks"] = checks
 
-    # Initialize interconnected 13-role workflow, auto-assignment & notification
-    try:
+    # Initialize interconnected 13-role workflow ONLY for newly created reports
+    # (never overwrite assignee on idempotent replay). Never swallow failure.
+    if saved.get("id") == report["id"]:
         from raksh_path.core.workflow_engine import initialize_report_workflow
         wf_meta = initialize_report_workflow(saved, track=report_type if report_type in ("fleet", "bus") else "standard")
         saved.update(wf_meta)
-    except Exception as exc:
-        logger.warning("Workflow init skipped for %s: %s", saved["id"], exc)
 
     linked_incident = None
     if create_linked_incident and lat is not None and lon is not None:
@@ -215,6 +214,17 @@ def submit_field_report(
     return saved
 
 
+VERIFY_ALLOWED_STAGES = {
+    "Field verified",
+    "Dispatch verified",
+    "Approved",
+    "Safety cleared",
+    "Work completed",
+    "Reopen service",
+    "Resolved",
+}
+
+
 def verify_field_report(
     report_id: str,
     new_status: str,
@@ -222,11 +232,14 @@ def verify_field_report(
     verifier_role: str,
     notes: Optional[str] = None,
     verified_water_depth_cm: Optional[float] = None,
+    verifier_region_id: Optional[str] = None,
+    enforce_workflow_stage: bool = True,
 ) -> Dict[str, Any]:
     """
     Transitions a field report to verified / rejected / duplicate.
     Only when verified does it update the hazard graph, record ML ground-truth feedback,
     and alert affected active vehicles.
+    Enforces that direct verification cannot bypass Field Crew workflow stages.
     """
     if new_status not in ("verified", "rejected", "duplicate"):
         raise ValueError("Status must be 'verified', 'rejected', or 'duplicate'")
@@ -234,6 +247,20 @@ def verify_field_report(
     existing = get_field_report_by_id(report_id)
     if not existing:
         raise ValueError(f"Field report '{report_id}' not found")
+
+    if verifier_role not in ("admin", "gov_admin") and verifier_region_id and existing.get("region_id"):
+        if verifier_region_id != existing.get("region_id"):
+            raise PermissionError(
+                f"Region mismatch: verifier region '{verifier_region_id}' cannot verify report in '{existing.get('region_id')}'."
+            )
+
+    if enforce_workflow_stage and new_status == "verified":
+        current_stage = existing.get("workflow_stage") or "Reported"
+        if current_stage not in VERIFY_ALLOWED_STAGES:
+            raise PermissionError(
+                f"Cannot directly verify report '{report_id}' while in stage '{current_stage}'. "
+                f"Complete Field Crew assessment first (expected stage in {sorted(VERIFY_ALLOWED_STAGES)})."
+            )
 
     updated = update_field_report_verification(
         report_id=report_id,
@@ -320,6 +347,13 @@ def verify_field_report(
                 "observed_depth_m": observed_m,
                 "vehicle_accessibility": existing.get("vehicle_accessibility"),
                 "label_verified": measurement_verified,
+                "verified_by": verifier_id,
+                "verified_at": (updated or {}).get("verified_at") or datetime.now(timezone.utc).isoformat(),
+                "data_origin": existing.get("data_origin") or "unknown",
+                "is_test": _looks_like_test_marker(report_id)
+                or _looks_like_test_marker(existing.get("reporter_id"))
+                or _looks_like_test_marker(existing.get("description"))
+                or _looks_like_test_marker(verifier_id),
             })
             ml_sample_recorded = True
 
@@ -378,13 +412,20 @@ def is_training_eligible_sample(sample: Dict[str, Any], report: Optional[Dict[st
     """
     if int(sample.get("label_verified") or 0) != 1:
         return False
+    if int(sample.get("is_test") or 0) == 1:
+        return False
     if sample.get("observed_depth_m") is None:
+        return False
+    sample_origin = str(sample.get("data_origin") or "unknown").strip().lower()
+    if sample_origin != "live":
         return False
     if _looks_like_test_marker(sample.get("report_id")) or _looks_like_test_marker(sample.get("id")):
         return False
+    if _looks_like_test_marker(sample.get("verified_by")):
+        return False
     if report:
-        origin = str(report.get("data_origin") or "").strip().lower()
-        if origin in NON_TRAINING_ORIGINS:
+        origin = str(report.get("data_origin") or "unknown").strip().lower()
+        if origin != "live":
             return False
         for fld in ("reporter_id", "verified_by", "reporter_callsign", "description"):
             if _looks_like_test_marker(report.get(fld)):

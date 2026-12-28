@@ -81,6 +81,18 @@ def test_v1_reports_gps_masking_and_patch_verify():
     )
     assert r_forbidden.status_code == 403
 
+    # Advance through assigned Field Crew stages before dispatcher PATCH verification
+    from raksh_path.core.security import create_access_token
+    assigned_uid = rep_res.json()["report"]["assigned_to_user_id"]
+    fc_tok, _ = create_access_token(assigned_uid, "field_crew", ["field_crew"], "Assigned Crew", is_demo=True)
+    for st, note in [("Assigned", None), ("Accepted", None), ("Arrived", None), ("Field verified", "Confirmed 35cm water")]:
+        st_res = client.post(
+            f"/api/v1/workflow/reports/{rep_id}/transition",
+            headers={"Authorization": f"Bearer {fc_tok}"},
+            json={"next_stage": st, "note": note or ""},
+        )
+        assert st_res.status_code == 200, st_res.text
+
     # Dispatcher verifies report with source & reason
     r_ok = client.patch(
         f"/reports/{rep_id}",

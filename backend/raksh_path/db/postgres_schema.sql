@@ -152,13 +152,17 @@ CREATE TABLE IF NOT EXISTS field_reports (
 
 CREATE TABLE IF NOT EXISTS ml_feedback_samples (
     id TEXT PRIMARY KEY,
-    report_id TEXT NOT NULL,
+    report_id TEXT NOT NULL REFERENCES field_reports(id),
     region_id TEXT NOT NULL,
     edge_id TEXT,
     predicted_depth_m DOUBLE PRECISION,
     observed_depth_m DOUBLE PRECISION,
     vehicle_accessibility TEXT,
     label_verified INTEGER DEFAULT 0,
+    verified_by TEXT,
+    verified_at TEXT,
+    data_origin TEXT DEFAULT 'unknown',
+    is_test INTEGER DEFAULT 0,
     created_at TEXT NOT NULL
 );
 

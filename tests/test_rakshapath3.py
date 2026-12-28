@@ -248,6 +248,17 @@ def test_field_crew_media_reporting_and_verification_gate():
     )
     assert v_forbidden.status_code == 403
 
+    # Advance through assigned Field Crew stages before dispatcher verification
+    from raksh_path.core.security import create_access_token
+    fc_tok, _ = create_access_token(rep["assigned_to_user_id"], "field_crew", ["field_crew"], "Assigned Crew", is_demo=True)
+    for st, note in [("Assigned", None), ("Accepted", None), ("Arrived", None), ("Field verified", "Confirmed via photo")]:
+        st_res = client.post(
+            f"/api/v1/workflow/reports/{rep['id']}/transition",
+            headers={"Authorization": f"Bearer {fc_tok}"},
+            json={"next_stage": st, "note": note or ""},
+        )
+        assert st_res.status_code == 200, st_res.text
+
     # Dispatcher verifies report -> updates graph & logs ML feedback sample
     v_ok = client.post(
         f"/reports/field/{rep['id']}/verify",
@@ -258,7 +269,7 @@ def test_field_crew_media_reporting_and_verification_gate():
     assert v_ok.json()["report"]["verification_status"] == "verified"
     assert v_ok.json()["ml_sample_recorded"] is True
 
-    ml = client.get("/reports/ml-feedback").json()
+    ml = client.get("/reports/ml-feedback", headers={"Authorization": f"Bearer {disp_tok}"}).json()
     assert ml["samples_count"] >= 1
 
 

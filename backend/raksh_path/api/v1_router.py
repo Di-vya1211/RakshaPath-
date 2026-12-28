@@ -42,6 +42,8 @@ from raksh_path.core.enterprise import (
 from raksh_path.core.workflow_engine import (
     build_13_role_matrix,
     transition_report_stage,
+    reassign_report,
+    can_view_report_timeline,
     get_report_timeline,
     get_workflow_queue_for_role,
 )
@@ -434,6 +436,39 @@ def v1_workflow_transition(
             actor_role=user["role"],
             note=payload.get("note"),
             track=payload.get("track"),
+            actor_region_id=user.get("jurisdiction_id"),
+            evidence_ref=payload.get("evidence_ref"),
+            evidence_refs=payload.get("evidence_refs"),
+        )
+        return {"success": True, **res}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@v1_router.post("/workflow/reports/{report_id}/reassign")
+def v1_workflow_reassign(
+    report_id: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    target_user_id = str(payload.get("target_user_id") or "").strip()
+    reason = str(payload.get("reason") or payload.get("note") or "").strip()
+    if not target_user_id:
+        raise HTTPException(status_code=422, detail="target_user_id is required.")
+    try:
+        res = reassign_report(
+            report_id=report_id,
+            target_user_id=target_user_id,
+            actor_id=user["sub"],
+            actor_role=user["role"],
+            reason=reason,
+            actor_region_id=user.get("jurisdiction_id"),
         )
         return {"success": True, **res}
     except KeyError as exc:
@@ -453,12 +488,7 @@ def v1_workflow_timeline(
     rep = get_field_report_by_id(report_id)
     if not rep:
         raise HTTPException(status_code=404, detail=f"Report '{report_id}' not found")
-    staff_roles = {
-        "field_crew", "dispatcher", "commander", "admin",
-        "transport_officer", "district_officer", "depot_manager", "gov_admin",
-        "company_admin", "safety_officer", "fleet_manager",
-    }
-    if user.get("role") not in staff_roles and rep.get("reporter_id") != user.get("sub"):
+    if not can_view_report_timeline(rep, user):
         raise HTTPException(status_code=403, detail="Not authorized to view this report's timeline")
     try:
         return {"success": True, **get_report_timeline(report_id, viewer_role=user.get("role"))}
@@ -472,7 +502,13 @@ def v1_workflow_queue(
     limit: int = Query(default=100, ge=1, le=500),
     user: Dict[str, Any] = Depends(get_current_user),
 ):
-    items = get_workflow_queue_for_role(user["role"], region_id=region_id, limit=limit)
+    items = get_workflow_queue_for_role(
+        user["role"],
+        region_id=region_id,
+        limit=limit,
+        user_id=user["sub"],
+        user_region_id=user.get("jurisdiction_id"),
+    )
     return {"success": True, "role": user["role"], "count": len(items), "reports": items}
 
 

@@ -309,9 +309,18 @@ def init_db() -> None:
             observed_depth_m REAL,
             vehicle_accessibility TEXT,
             label_verified INTEGER DEFAULT 0,
-            created_at TEXT NOT NULL
+            verified_by TEXT,
+            verified_at TEXT,
+            data_origin TEXT DEFAULT 'unknown',
+            is_test INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (report_id) REFERENCES field_reports (id)
         )
     """)
+    _ensure_column(cursor, "ml_feedback_samples", "verified_by", "TEXT")
+    _ensure_column(cursor, "ml_feedback_samples", "verified_at", "TEXT")
+    _ensure_column(cursor, "ml_feedback_samples", "data_origin", "TEXT DEFAULT 'unknown'")
+    _ensure_column(cursor, "ml_feedback_samples", "is_test", "INTEGER DEFAULT 0")
 
     # 11. IoT & Field Sensor Nodes (Module 1)
     cursor.execute("""
@@ -1011,9 +1020,10 @@ def save_ml_feedback_sample(sample: Dict[str, Any]) -> None:
     cursor.execute("""
         INSERT INTO ml_feedback_samples (
             id, report_id, region_id, edge_id, predicted_depth_m,
-            observed_depth_m, vehicle_accessibility, label_verified, created_at
+            observed_depth_m, vehicle_accessibility, label_verified,
+            verified_by, verified_at, data_origin, is_test, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         sample.get("id") or f"MLF-{uuid.uuid4().hex[:10].upper()}",
         sample["report_id"],
@@ -1023,6 +1033,10 @@ def save_ml_feedback_sample(sample: Dict[str, Any]) -> None:
         sample.get("observed_depth_m"),
         sample.get("vehicle_accessibility"),
         1 if sample.get("label_verified", False) else 0,
+        sample.get("verified_by"),
+        sample.get("verified_at"),
+        sample.get("data_origin") or "unknown",
+        1 if sample.get("is_test") else 0,
         sample.get("created_at", _utc_now()),
     ))
     conn.commit()
@@ -1757,7 +1771,7 @@ def get_notifications_for_user(
 ) -> List[Dict[str, Any]]:
     conn = get_db_connection()
     cursor = conn.cursor()
-    clauses = ["(recipient_user_id = ? OR recipient_role = ? OR (recipient_user_id IS NULL AND recipient_role IS NULL))"]
+    clauses = ["(recipient_user_id = ? OR (recipient_user_id IS NULL AND recipient_role = ?) OR (recipient_user_id IS NULL AND recipient_role IS NULL))"]
     params: List[Any] = [user_id, role]
     if organization_id:
         clauses.append("(organization_id IS NULL OR organization_id = ?)")
@@ -1781,11 +1795,15 @@ def mark_notification_read(notification_id: str, user_id: str, role: str) -> Opt
     cursor.execute(
         """
         UPDATE notifications SET is_read = 1, read_at = ?
-        WHERE id = ? AND (recipient_user_id = ? OR recipient_user_id IS NULL OR recipient_role = ?)
+        WHERE id = ? AND (recipient_user_id = ? OR (recipient_user_id IS NULL AND recipient_role = ?))
         """,
         (now, notification_id, user_id, role),
     )
+    updated_rows = cursor.rowcount
     conn.commit()
+    if updated_rows == 0:
+        conn.close()
+        return None
     cursor.execute("SELECT * FROM notifications WHERE id = ?", (notification_id,))
     row = cursor.fetchone()
     conn.close()

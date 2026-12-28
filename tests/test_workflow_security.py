@@ -1,0 +1,445 @@
+"""
+Comprehensive security & stage-gate tests for feature/workflow-security:
+- Exact order: Citizen -> assigned Field Crew -> Dispatcher -> Commander
+  -> assigned Field Team -> Final Authority (admin) -> Resolved -> original Citizen
+- Allowed and denied access at every stage (role, region, assignment, skipped stage)
+- Direct verify bypass blocked on POST /reports/field/{id}/verify and PATCH /reports/{id}
+- Anonymous users never receive field_crew identity
+- Workflow/assignment initialization failure returns 503 (never silent success)
+- Authorized, audited reassignment (and denied unauthorized/invalid reassignment)
+- Completion evidence required before Work completed
+- Private resolution notification delivered ONLY to original citizen (not other citizens)
+- WebSocket broadcast isolation (private events vs public hazard warnings)
+- Configurable FINAL_AUTHORITY_ROLE
+"""
+import asyncio
+import uuid
+import pytest
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+
+from raksh_path.api.app import app
+from raksh_path.core.security import create_access_token, hash_password, save_user_record
+from raksh_path.core.workflow_engine import (
+    get_final_authority_role,
+    get_allowed_decisions,
+)
+from raksh_path.realtime.ws_manager import (
+    WebSocketManager,
+    EVENT_ROLE_MATRIX,
+    PUBLIC_EVENTS,
+)
+
+client = TestClient(app, client=("workflow-security-tests", 50300))
+
+
+def _make_user(prefix: str, role: str, region_id: str = "prayagraj") -> dict:
+    uid = f"{prefix}-{uuid.uuid4().hex[:6]}"
+    save_user_record({
+        "user_id": uid,
+        "display_name": f"TEST {role} {uid}",
+        "roles": [role],
+        "jurisdiction_id": region_id,
+        "status": "active",
+        "is_demo": True,
+        "id_verification_status": "verified",
+        "password_hash": hash_password("TestPass123!"),
+    })
+    tok, _ = create_access_token(
+        user_id=uid,
+        role=role,
+        roles=[role],
+        display_name=f"TEST {role}",
+        jurisdiction_id=region_id,
+        is_demo=True,
+    )
+    return {"user_id": uid, "token": tok, "headers": {"Authorization": f"Bearer {tok}"}, "region_id": region_id}
+
+
+def _submit_citizen_report(citizen: dict, region_id: str = "prayagraj") -> str:
+    resp = client.post(
+        "/reports",
+        headers=citizen["headers"],
+        json={
+            "region_id": region_id,
+            "lat": 25.4358,
+            "lon": 81.8463,
+            "hazard_type": "flooded_road",
+            "water_depth_cm": 35,
+            "description": "TEST workflow security report",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["id"]
+
+
+def test_private_events_not_broadcast_to_all_13_roles():
+    for private_evt in ("workflow.transitioned", "workflow.reassigned", "report.verified", "incident.resolved", "notification.created"):
+        allowed = EVENT_ROLE_MATRIX.get(private_evt, set())
+        assert "citizen" not in allowed, f"{private_evt} must not allow citizen broadcast"
+        assert "driver" not in allowed, f"{private_evt} must not allow driver broadcast"
+    # Public hazard warnings remain separate
+    for pub_evt in ("alert.created", "road.closed", "flood.prediction_updated"):
+        assert pub_evt in PUBLIC_EVENTS
+
+
+def test_anonymous_cannot_get_field_crew_identity():
+    # Crew report without auth must be 401
+    r_crew = client.post(
+        "/reports/field",
+        data={
+            "region_id": "prayagraj",
+            "report_type": "road_hazard",
+            "hazard_type": "flooded_road",
+            "lat": "25.4358",
+            "lon": "81.8463",
+            "description": "TEST anon crew attempt",
+        },
+    )
+    assert r_crew.status_code == 401, r_crew.text
+
+    # Citizen observation without auth must record reporter_role='citizen', never 'field_crew'
+    r_cit = client.post(
+        "/reports/field",
+        data={
+            "region_id": "prayagraj",
+            "report_type": "citizen_observation",
+            "hazard_type": "flooded_road",
+            "lat": "25.4358",
+            "lon": "81.8463",
+            "description": "TEST anon citizen observation",
+        },
+    )
+    assert r_cit.status_code == 200, r_cit.text
+    rep = r_cit.json()["report"]
+    assert rep["reporter_role"] == "citizen"
+    assert rep["reporter_id"] == "guest-anon"
+
+
+def test_workflow_init_failure_does_not_return_success():
+    citizen = _make_user("cit-fail", "citizen")
+    with patch("raksh_path.core.workflow_engine.initialize_report_workflow", side_effect=RuntimeError("no crew available")):
+        r = client.post(
+            "/reports",
+            headers=citizen["headers"],
+            json={
+                "region_id": "prayagraj",
+                "lat": 25.4358,
+                "lon": 81.8463,
+                "hazard_type": "waterlogging",
+                "description": "TEST wf init fail",
+            },
+        )
+    assert r.status_code == 503, r.text
+
+
+def test_direct_verify_bypass_is_blocked():
+    citizen = _make_user("cit-bypass", "citizen")
+    dispatcher = _make_user("disp-bypass", "dispatcher", "prayagraj")
+    report_id = _submit_citizen_report(citizen, "prayagraj")
+
+    r1 = client.post(
+        f"/reports/field/{report_id}/verify",
+        headers=dispatcher["headers"],
+        json={"status": "verified", "notes": "Attempting direct bypass"},
+    )
+    assert r1.status_code == 409, r1.text
+
+    r2 = client.patch(
+        f"/reports/{report_id}",
+        headers=dispatcher["headers"],
+        json={"status": "verified", "reason": "Attempting PATCH bypass"},
+    )
+    assert r2.status_code == 409, r2.text
+
+
+def test_full_workflow_security_allowed_and_denied_every_stage():
+    cit_owner = _make_user("cit-own", "citizen", "prayagraj")
+    cit_other = _make_user("cit-oth", "citizen", "prayagraj")
+    crew_other = _make_user("crew-oth", "field_crew", "prayagraj")
+    crew_patna = _make_user("crew-pat", "field_crew", "patna")
+    disp_pray = _make_user("disp-pry", "dispatcher", "prayagraj")
+    disp_patna = _make_user("disp-pat", "dispatcher", "patna")
+    cmd_pray = _make_user("cmd-pry", "commander", "prayagraj")
+    admin_u = _make_user("adm-fin", "admin", "prayagraj")
+
+    report_id = _submit_citizen_report(cit_owner, "prayagraj")
+
+    # Find who was auto-assigned
+    tl = client.get(f"/api/v1/workflow/reports/{report_id}/timeline", headers=admin_u["headers"])
+    assert tl.status_code == 200, tl.text
+    assigned_uid = tl.json()["assigned_to_user_id"]
+    assert assigned_uid is not None
+
+    # Create a token for the auto-assigned field_crew user
+    assigned_tok, _ = create_access_token(
+        user_id=assigned_uid,
+        role="field_crew",
+        roles=["field_crew"],
+        display_name="Assigned Crew",
+        jurisdiction_id="prayagraj",
+        is_demo=True,
+    )
+    assigned_hdrs = {"Authorization": f"Bearer {assigned_tok}"}
+
+    # Timeline visibility: other citizen denied, wrong region dispatcher denied, owner & assigned & admin allowed
+    assert client.get(f"/api/v1/workflow/reports/{report_id}/timeline", headers=cit_other["headers"]).status_code == 403
+    assert client.get(f"/api/v1/workflow/reports/{report_id}/timeline", headers=disp_patna["headers"]).status_code == 403
+    assert client.get(f"/api/v1/workflow/reports/{report_id}/timeline", headers=cit_owner["headers"]).status_code == 200
+    assert client.get(f"/api/v1/workflow/reports/{report_id}/timeline", headers=assigned_hdrs).status_code == 200
+
+    # Queue visibility: other citizen must NOT see owner's report
+    q_other = client.get("/api/v1/workflow/queue", headers=cit_other["headers"]).json()["reports"]
+    assert all(r["id"] != report_id for r in q_other)
+
+    # Skipped stage denied: citizen/dispatcher/commander cannot jump Reported -> Field verified / Approved / Resolved
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=cit_owner["headers"],
+        json={"next_stage": "Assigned"},
+    ).status_code == 403
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=disp_pray["headers"],
+        json={"next_stage": "Dispatch verified", "note": "skip"},
+    ).status_code == 403
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=assigned_hdrs,
+        json={"next_stage": "Field verified", "note": "skip assign/accept/arrive"},
+    ).status_code == 403
+
+    # Wrong assignee & wrong region denied
+    if crew_other["user_id"] != assigned_uid:
+        assert client.post(
+            f"/api/v1/workflow/reports/{report_id}/transition",
+            headers=crew_other["headers"],
+            json={"next_stage": "Assigned"},
+        ).status_code == 403
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=crew_patna["headers"],
+        json={"next_stage": "Assigned"},
+    ).status_code == 403
+
+    # Unauthorized reassignment denied; missing reason denied; wrong role target denied
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/reassign",
+        headers=cit_owner["headers"],
+        json={"target_user_id": crew_other["user_id"], "reason": "nope"},
+    ).status_code == 403
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/reassign",
+        headers=disp_pray["headers"],
+        json={"target_user_id": crew_other["user_id"], "reason": ""},
+    ).status_code == 422
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/reassign",
+        headers=disp_pray["headers"],
+        json={"target_user_id": cit_other["user_id"], "reason": "wrong role"},
+    ).status_code == 403
+
+    # Authorized reassignment succeeds & updates assignee
+    r_reassign = client.post(
+        f"/api/v1/workflow/reports/{report_id}/reassign",
+        headers=disp_pray["headers"],
+        json={"target_user_id": crew_other["user_id"], "reason": "Crew closer to sector"},
+    )
+    assert r_reassign.status_code == 200, r_reassign.text
+    assert r_reassign.json()["new_assignee"] == crew_other["user_id"]
+    crew_hdrs = crew_other["headers"]
+
+    # Step through: Reported -> Assigned -> Accepted -> Arrived -> Field verified
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=crew_hdrs,
+        json={"next_stage": "Assigned"},
+    ).status_code == 200
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=crew_hdrs,
+        json={"next_stage": "Accepted"},
+    ).status_code == 200
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=crew_hdrs,
+        json={"next_stage": "Arrived"},
+    ).status_code == 200
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=crew_hdrs,
+        json={"next_stage": "Field verified", "note": "Depth 35cm confirmed on site"},
+    ).status_code == 200
+
+    # Now Dispatcher verify succeeds (region mismatch still denied)
+    assert client.post(
+        f"/reports/field/{report_id}/verify",
+        headers=disp_patna["headers"],
+        json={"status": "verified", "notes": "wrong region"},
+    ).status_code == 409
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=disp_pray["headers"],
+        json={"next_stage": "Dispatch verified", "note": "Verified by dispatcher"},
+    ).status_code == 200
+
+    # Commander approval (dispatcher denied here)
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=disp_pray["headers"],
+        json={"next_stage": "Approved", "note": "wrong role"},
+    ).status_code == 403
+    r_app = client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=cmd_pray["headers"],
+        json={"next_stage": "Approved", "note": "Approved for field team action"},
+    )
+    assert r_app.status_code == 200, r_app.text
+
+    # Field Team assigned for Work completed — find assigned team member
+    ft_uid = r_app.json()["report"]["assigned_to_user_id"]
+    ft_tok, _ = create_access_token(
+        user_id=ft_uid,
+        role="field_crew",
+        roles=["field_crew"],
+        display_name="Assigned Field Team",
+        jurisdiction_id="prayagraj",
+        is_demo=True,
+    )
+    ft_hdrs = {"Authorization": f"Bearer {ft_tok}"}
+
+    # Completion WITHOUT evidence must be rejected (422)
+    r_no_ev = client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=ft_hdrs,
+        json={"next_stage": "Work completed", "note": "Cleared road"},
+    )
+    assert r_no_ev.status_code == 422, r_no_ev.text
+
+    # Completion WITH evidence succeeds
+    r_ev = client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=ft_hdrs,
+        json={
+            "next_stage": "Work completed",
+            "note": "Cleared drainage and reopened lane",
+            "evidence_ref": "uploads/photo_completion_test.png",
+        },
+    )
+    assert r_ev.status_code == 200, r_ev.text
+
+    # Final Authority (admin) only — dispatcher/commander denied
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=disp_pray["headers"],
+        json={"next_stage": "Resolved", "note": "wrong role"},
+    ).status_code == 403
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=cmd_pray["headers"],
+        json={"next_stage": "Resolved", "note": "wrong role"},
+    ).status_code == 403
+
+    r_res = client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=admin_u["headers"],
+        json={"next_stage": "Resolved", "note": "Final verification passed"},
+    )
+    assert r_res.status_code == 200, r_res.text
+
+    # Private resolution notification: ONLY original citizen sees it
+    owner_notifs = client.get("/api/v1/notifications", headers=cit_owner["headers"]).json()["notifications"]
+    other_notifs = client.get("/api/v1/notifications", headers=cit_other["headers"]).json()["notifications"]
+    owner_match = [n for n in owner_notifs if n.get("target_id") == report_id and n.get("event_type") == "workflow.completed"]
+    other_match = [n for n in other_notifs if n.get("target_id") == report_id]
+    assert len(owner_match) == 1
+    assert len(other_match) == 0
+
+    # Other citizen cannot mark original citizen's private notification as read
+    notif_id = owner_match[0]["id"]
+    mark_other = client.post(f"/api/v1/notifications/{notif_id}/read", headers=cit_other["headers"])
+    assert mark_other.status_code in (403, 404)
+
+
+def test_final_authority_role_is_configurable(monkeypatch):
+    assert get_final_authority_role() == "admin"
+    assert "Resolved" in get_allowed_decisions("Work completed", "admin", "standard")
+    assert get_allowed_decisions("Work completed", "gov_admin", "standard") == []
+
+    monkeypatch.setenv("FINAL_AUTHORITY_ROLE", "gov_admin")
+    assert get_final_authority_role() == "gov_admin"
+    assert "Resolved" in get_allowed_decisions("Work completed", "gov_admin", "standard")
+    assert get_allowed_decisions("Work completed", "admin", "standard") == []
+
+
+def test_websocket_recipient_filtering():
+    class _FakeWS:
+        def __init__(self):
+            self.messages = []
+
+        async def accept(self):
+            pass
+
+        async def send_json(self, msg):
+            self.messages.append(msg)
+
+    mgr = WebSocketManager()
+
+    async def _run():
+        ws_owner = _FakeWS()
+        ws_other = _FakeWS()
+        ws_anon = _FakeWS()
+        ws_disp_other = _FakeWS()
+        ws_disp_same = _FakeWS()
+
+        t_owner, _ = create_access_token("u-owner", "citizen", ["citizen"], "Owner", is_demo=True)
+        t_other, _ = create_access_token("u-other", "citizen", ["citizen"], "Other", is_demo=True)
+        t_d_oth, _ = create_access_token("u-d-pat", "dispatcher", ["dispatcher"], "Disp Patna", jurisdiction_id="patna", is_demo=True)
+        t_d_sam, _ = create_access_token("u-d-pry", "dispatcher", ["dispatcher"], "Disp Prayagraj", jurisdiction_id="prayagraj", is_demo=True)
+
+        await mgr.connect(ws_owner, token=t_owner, region_id="prayagraj")
+        await mgr.connect(ws_other, token=t_other, region_id="prayagraj")
+        await mgr.connect(ws_anon, token=None, region_id="prayagraj")
+        await mgr.connect(ws_disp_other, token=t_d_oth, region_id="patna")
+        await mgr.connect(ws_disp_same, token=t_d_sam, region_id="prayagraj")
+
+        # Private notification ONLY to u-owner
+        await mgr.broadcast(
+            event_type="notification.created",
+            payload={"id": "N1", "recipient_user_id": "u-owner", "title": "Resolved"},
+            region_id="prayagraj",
+            recipient_user_id="u-owner",
+        )
+        # Private workflow transition in prayagraj
+        await mgr.broadcast(
+            event_type="workflow.transitioned",
+            payload={"report_id": "R1", "to_status": "Resolved"},
+            region_id="prayagraj",
+            allowed_user_ids={"u-owner"},
+        )
+        # Public hazard warning
+        await mgr.broadcast(
+            event_type="road.closed",
+            payload={"reason": "Flooding"},
+            region_id="prayagraj",
+        )
+
+        def _types(ws):
+            return [m["event_type"] for m in ws.messages]
+
+        assert "notification.created" in _types(ws_owner)
+        assert "notification.created" not in _types(ws_other)
+        assert "notification.created" not in _types(ws_anon)
+        assert "notification.created" not in _types(ws_disp_same)
+
+        assert "workflow.transitioned" in _types(ws_owner)
+        assert "workflow.transitioned" in _types(ws_disp_same)
+        assert "workflow.transitioned" not in _types(ws_other)
+        assert "workflow.transitioned" not in _types(ws_anon)
+        assert "workflow.transitioned" not in _types(ws_disp_other)
+
+        assert "road.closed" in _types(ws_owner)
+        assert "road.closed" in _types(ws_other)
+        assert "road.closed" in _types(ws_anon)
+
+    asyncio.run(_run())
