@@ -24,6 +24,7 @@ import {
 } from '../api/roadStatus.mjs';
 import { t } from '../api/i18n';
 import Nh107CorridorPanel from './Nh107CorridorPanel';
+import SafetyCheckinCard from './SafetyCheckinCard';
 import { API_BASE_URL } from '../api/config.mjs';
 
 const API_BASE = API_BASE_URL;
@@ -337,6 +338,9 @@ export default function RoadStatusView({
             );
           })}
         </div>
+
+        {/* Traveller Safe / Need Help Check-in (road status screen only) */}
+        <SafetyCheckinCard lang={lang} />
 
         {/* NH107 Read-Only Map Preview (strictly isolated from DEMO controls below) */}
         <Nh107CorridorPanel lang={lang} />

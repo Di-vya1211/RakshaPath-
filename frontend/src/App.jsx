@@ -35,6 +35,7 @@ import { CITY_PRESETS, NETWORK_NODES, VEHICLE_PROFILES } from './api/embeddedEng
 import { deriveUnitVehicleProfile, detectCityPreset, formatDisplayName, selectAlerts } from './api/reportUtils';
 import { t } from './api/i18n';
 import { classifyShareError, formatRemainingTime } from './api/sosShareStatus.mjs';
+import { clearOfflineCheckinQueue } from './api/safetyCheckin.mjs';
 
 const ALL_VIEWS = [
   'splash',
@@ -621,6 +622,7 @@ export default function App() {
     setDestNodeId(null);
     setCustomRouteEndpoints(null);
     setRouteData(null);
+    clearOfflineCheckinQueue();
     handleSelectView('login');
   };
 
@@ -751,6 +753,9 @@ export default function App() {
       <>
         <AuthPage
           onAuthComplete={(session,business) => {
+            if (currentUser?.user_id !== session.user?.user_id) {
+              clearOfflineCheckinQueue();
+            }
             if (activeTrip.shareId && currentUser?.user_id !== session.user?.user_id) {
               handleEndTrip().then(result => {
                 if (!result.ok) window.alert('Location sharing paused. The previous link may still show the last location until expiry.');
