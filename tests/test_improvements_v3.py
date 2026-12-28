@@ -52,14 +52,16 @@ def test_four_cities_road_graphs_and_routing(city):
         )
         assert res.status_code == 200
         data = res.json()
-        assert data["is_road_verified"] is True
-        assert data["data_quality"] == "verified_road_graph"
+        assert data["graph_source"] == "city_road_network"
+        assert data["is_road_verified"] is False
+        assert data["preview_only"] is True
+        assert data["data_quality"] == "unverified_road_access"
         sc = data["safe_corridor"]
         assert len(sc["coordinates"]) >= 2
-        if sc["is_fully_passable"] is False:
-            assert sc["safety_grade"] == "ROUTE BLOCKED"
-        else:
-            assert sc["safety_grade"] in ("GRADE A - OPTIMAL", "GRADE B - CAUTION")
+        assert sc["safety_grade"] == "UNVERIFIED"
+        flagged = any(seg["is_passable"] is False for seg in sc["segments"])
+        assert sc["is_fully_passable"] is (False if flagged else None)
+        assert all(seg["road_access_verified"] is False for seg in sc["segments"])
 
 
 def test_role_permissions_and_claimed_dispatch_guard():

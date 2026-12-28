@@ -35,7 +35,9 @@ def test_v1_routes_bus_and_car_with_shared_crossings():
         )
         assert res.status_code == 200
         data = res.json()
-        assert data["both_routes_closed"] is False
+        assert data["both_routes_closed"] is None
+        assert data["preview_only"] is True
+        assert data["is_road_verified"] is False
         assert "shared_crossings" in data
         assert "shares_critical_crossing" in data
         assert len(data["safe_corridor"]["coordinates"]) >= 2
