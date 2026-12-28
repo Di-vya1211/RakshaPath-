@@ -55,6 +55,7 @@ import {
   formatRemainingTime,
   buildFamilyShareUrl,
 } from '../api/sosShareStatus.mjs';
+import { resolveHospitalCapacity, resolveShelterCapacity } from '../api/facilityStatus.mjs';
 
 export default function RouteOutputView({
   lang = 'en',
@@ -535,8 +536,7 @@ export default function RouteOutputView({
 
   const [link, setLink] = useState('');
   useEffect(() => {
-    if (!activeTrip?.shareId) return;
-    const tick = setInterval(() => setShareNowMs(Date.now()), 30000);
+    const tick = setInterval(() => setShareNowMs(Date.now()), activeTrip?.shareId ? 30000 : 60000);
     return () => clearInterval(tick);
   }, [activeTrip?.shareId]);
   const currentFix = async () => {
@@ -1286,75 +1286,138 @@ export default function RouteOutputView({
 
         {/* Nearby Facilities filtered by distance from route (Issues 8 & 17) */}
         <div className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-bold text-[#202124]">Nearby Hospitals &amp; Shelters (&le;35 km)</span>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-bold text-[#202124]">{t(lang, 'fac_nearby_title')}</span>
+            <span className="text-[10px] text-[#737373]">{t(lang, 'fac_expiry_rule')}</span>
           </div>
 
           {nearbyShelters.length === 0 && nearbyHospitals.length === 0 ? (
             <div className="p-3 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] text-xs text-[#737373]">
-              No local data for your area within 35 km of your current location.
+              {t(lang, 'fac_no_local_data')}
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-2">
-              {nearbyShelters.map((s, idx) => (
-                <div key={s.id || idx} className="p-3 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] flex items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-8 h-8 rounded-xl bg-[#FCE9DD] text-[#E87532] flex items-center justify-center shrink-0">
-                      <Home className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="font-bold text-[#202124] break-words">{s.name}</div>
-                      <div className="text-[11px] text-[#737373]">
-                        Shelter • {s.distance_km != null ? `${s.distance_km} km away • ` : ''}
-                        {s.capacity_available ?? s.available_capacity ?? 'Ref'} beds
-                      </div>
-                    </div>
-                  </div>
-                  <span className="px-2 py-0.5 rounded-lg bg-amber-100 text-amber-950 border border-amber-400 text-[10px] font-extrabold shrink-0">
-                    {s.is_live_verified ? 'LIVE' : 'DEMO / SEED DATA'}
-                  </span>
-                </div>
-              ))}
-
-              {nearbyHospitals.map((h, idx) => (
-                <div key={h.id || idx} className="p-3 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] space-y-2 text-xs">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="w-8 h-8 rounded-xl bg-white border border-[#F0E5DD] text-[#E87532] flex items-center justify-center shrink-0">
-                        <Building2 className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="font-bold text-[#202124] break-words">{h.name}</div>
-                        <div className="text-[11px] text-[#737373]">
-                          {h.distance_km != null ? `${h.distance_km} km (straight-line) • ` : ''}
-                          Live Beds: {h.bed_availability_verified ? `ICU ${h.beds_icu_avail} / Trauma ${h.beds_trauma_avail}` : 'Unknown'}
+              {nearbyShelters.map((s, idx) => {
+                const sc = resolveShelterCapacity(s, shareNowMs, lang);
+                return (
+                  <div key={s.id || idx} className="p-3 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] space-y-1.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-8 h-8 rounded-xl bg-[#FCE9DD] text-[#E87532] flex items-center justify-center shrink-0">
+                          <Home className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="font-bold text-[#202124] break-words">{s.name}</div>
+                          <div className="text-[11px] text-[#737373]">
+                            {s.distance_km != null ? `${s.distance_km} km • ` : ''}
+                            {t(lang, 'fac_status')}: <b>{sc.statusLabel}</b> • {t(lang, 'fac_capacity')}: <b>{sc.capacityAvailable}</b> / {sc.capacityTotal}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                    <span className="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-950 border border-amber-400 text-[11px] font-extrabold shrink-0">
-                      {h.bed_availability_verified ? 'LIVE HMIS' : 'DEMO / SEED REF'}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2 pl-10">
-                    <a
-                      href={`tel:${h.phone || '108'}`}
-                      className="px-2.5 py-1 rounded-lg bg-white border border-[#F0E5DD] text-[#202124] font-bold text-[11px] inline-flex items-center gap-1"
-                    >
-                      <PhoneCall className="w-3 h-3 text-[#E87532]" /> Call
-                    </a>
-                    {h.lat != null && h.lon != null && (
-                      <a
-                        href={`https://www.openstreetmap.org/directions?to=${h.lat},${h.lon}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="px-2.5 py-1 rounded-lg bg-[#FCE9DD] text-[#9A3412] font-bold text-[11px]"
+                      <span
+                        className={`px-2 py-0.5 rounded-lg border text-[10px] font-extrabold shrink-0 ${
+                          sc.isVerifiedLive
+                            ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                            : 'bg-amber-100 text-amber-950 border-amber-400'
+                        }`}
                       >
-                        Directions
+                        {sc.isDemo ? t(lang, 'fac_demo_badge') : sc.isExpired ? t(lang, 'fac_expired_badge') : t(lang, 'fac_live_verified')}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-[#737373] pl-10 space-y-0.5">
+                      <div>{t(lang, 'fac_source')}: <b>{sc.sourceLabel}</b></div>
+                      <div>{t(lang, 'fac_last_updated')}: <b>{sc.lastUpdatedLabel}</b></div>
+                      <div>{t(lang, 'fac_call_to_confirm')}</div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 pl-10">
+                      {sc.phone.showCallButton ? (
+                        <a
+                          href={`tel:${sc.phone.number}`}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-[#F0E5DD] text-[#202124] font-bold text-[11px] inline-flex items-center gap-1"
+                        >
+                          <PhoneCall className="w-3 h-3 text-[#E87532]" /> {t(lang, 'fac_call_facility')} {sc.phone.number}
+                        </a>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded bg-white border border-amber-200 text-amber-900 text-[10px] font-semibold">
+                          {sc.phone.hasNumber ? `${sc.phone.number} (${t(lang, 'fac_phone_unverified')})` : t(lang, 'fac_phone_unverified')}
+                        </span>
+                      )}
+                      <a href="tel:112" className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-bold text-[11px]">
+                        {t(lang, 'fac_call_112')}
                       </a>
-                    )}
+                      <a href="tel:108" className="px-2.5 py-1 rounded-lg bg-white border border-red-200 text-red-700 font-bold text-[11px]">
+                        {t(lang, 'fac_call_108')}
+                      </a>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
+
+              {nearbyHospitals.map((h, idx) => {
+                const hc = resolveHospitalCapacity(h, shareNowMs, lang);
+                return (
+                  <div key={h.id || idx} className="p-3 rounded-2xl bg-[#FFF9F5] border border-[#F0E5DD] space-y-2 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-8 h-8 rounded-xl bg-white border border-[#F0E5DD] text-[#E87532] flex items-center justify-center shrink-0">
+                          <Building2 className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="font-bold text-[#202124] break-words">{h.name}</div>
+                          <div className="text-[11px] text-[#737373]">
+                            {h.distance_km != null ? `${h.distance_km} km • ` : ''}
+                            {t(lang, 'fac_icu')}: <b>{hc.bedsIcu}</b> / {t(lang, 'fac_trauma')}: <b>{hc.bedsTrauma}</b> / {t(lang, 'fac_general')}: <b>{hc.bedsGeneral}</b>
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`px-2.5 py-1 rounded-lg border text-[10px] font-extrabold shrink-0 ${
+                          hc.isVerifiedLive
+                            ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                            : 'bg-amber-100 text-amber-950 border-amber-400'
+                        }`}
+                      >
+                        {hc.isDemo ? t(lang, 'fac_demo_badge') : hc.isExpired ? t(lang, 'fac_expired_badge') : hc.isVerifiedLive ? t(lang, 'fac_live_hmis') : t(lang, 'fac_unknown')}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-[#737373] pl-10 space-y-0.5">
+                      <div>{t(lang, 'fac_source')}: <b>{hc.sourceLabel}</b></div>
+                      <div>{t(lang, 'fac_last_updated')}: <b>{hc.lastUpdatedLabel}</b></div>
+                      <div>{t(lang, 'fac_call_to_confirm')}</div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pl-10">
+                      {hc.phone.showCallButton ? (
+                        <a
+                          href={`tel:${hc.phone.number}`}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-[#F0E5DD] text-[#202124] font-bold text-[11px] inline-flex items-center gap-1"
+                        >
+                          <PhoneCall className="w-3 h-3 text-[#E87532]" /> {t(lang, 'fac_call_facility')} {hc.phone.number}
+                        </a>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded bg-white border border-amber-200 text-amber-900 text-[10px] font-semibold">
+                          {hc.phone.hasNumber ? `${hc.phone.number} (${t(lang, 'fac_phone_unverified')})` : t(lang, 'fac_phone_unverified')}
+                        </span>
+                      )}
+                      <a href="tel:112" className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-bold text-[11px]">
+                        {t(lang, 'fac_call_112')}
+                      </a>
+                      <a href="tel:108" className="px-2.5 py-1 rounded-lg bg-white border border-red-200 text-red-700 font-bold text-[11px]">
+                        {t(lang, 'fac_call_108')}
+                      </a>
+                      {h.lat != null && h.lon != null && (
+                        <a
+                          href={`https://www.openstreetmap.org/directions?to=${h.lat},${h.lon}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-2.5 py-1 rounded-lg bg-[#FCE9DD] text-[#9A3412] font-bold text-[11px]"
+                        >
+                          {t(lang, 'fac_directions')}
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

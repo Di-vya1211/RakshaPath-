@@ -1177,6 +1177,7 @@ export default function App() {
                   vehicleLivePos={vehicleLivePos}
                   userGpsCoords={userGpsCoords}
                   vehicleProfile={VEHICLE_PROFILES[vehicleType]}
+                  lang={lang}
                 />
 
                 {isCivilianMode && (
@@ -1192,9 +1193,9 @@ export default function App() {
                               },
                               assigned_hospital: {
                                 name: destName,
-                                beds_trauma_avail: 16,
-                                beds_icu_avail: 18,
-                                beds_general_avail: 72,
+                                beds_trauma_avail: 'Unknown',
+                                beds_icu_avail: 'Unknown',
+                                beds_general_avail: 'Unknown',
                               },
                               assigned_vehicle: {
                                 callsign: 'Verified Emergency Corridor',

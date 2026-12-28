@@ -17,6 +17,8 @@ import {
   Crosshair
 } from 'lucide-react';
 import { getRouteLegend, getRouteState } from '../api/reportUtils';
+import { t } from '../api/i18n';
+import { resolveHospitalCapacity } from '../api/facilityStatus.mjs';
 
 import Fallback2DMap from './Fallback2DMap';
 
@@ -93,6 +95,7 @@ export default function MapView({
   fitToRegionOnly = false,
   hasBottomBanner = false,
   onRequestGps = null,
+  lang = 'en',
 }) {
   const mapContainer = useRef(null);
   const map = useRef(null);
@@ -458,14 +461,29 @@ export default function MapView({
         'flex items-center justify-center w-8 h-8 rounded-full bg-slate-900 border-2 border-emerald-400 text-emerald-400 font-bold shadow-lg shadow-emerald-950/60 cursor-pointer transform hover:scale-110 transition-transform';
       el.innerHTML = `<span style="font-size: 15px;">🏥</span>`;
 
+      const hc = resolveHospitalCapacity(h, Date.now(), lang);
+      const badgeText = hc.isDemo
+        ? t(lang, 'fac_demo_badge')
+        : hc.isExpired
+        ? t(lang, 'fac_expired_badge')
+        : hc.isVerifiedLive
+        ? t(lang, 'fac_live_hmis')
+        : t(lang, 'fac_unknown');
       const popup = new maplibregl.Popup({ offset: 15, closeButton: false }).setHTML(`
-        <div style="background:#0f172a; color:#f8fafc; padding:10px 14px; border-radius:10px; border:1px solid #1e293b; font-family:sans-serif; min-width:200px;">
-          <div style="font-weight:700; font-size:13px; color:#34d399; margin-bottom:4px;">${h.name}</div>
-          <div style="font-size:11px; color:#94a3b8; margin-bottom:6px;">Emergency Relief & Medical Hub</div>
-          <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px; font-size:11px;">
-            <div style="background:#1e293b; padding:4px 6px; border-radius:4px;">Trauma Beds: <b style="color:#38bdf8;">${h.bed_availability_verified && Number.isInteger(h.beds_trauma_avail) ? h.beds_trauma_avail : 'Unknown'}</b></div>
-            <div style="background:#1e293b; padding:4px 6px; border-radius:4px;">ICU Beds: <b style="color:#a78bfa;">${h.bed_availability_verified && Number.isInteger(h.beds_icu_avail) ? h.beds_icu_avail : 'Unknown'}</b></div>
-            <div style="background:#1e293b; padding:4px 6px; border-radius:4px; grid-column:span 2;">General Beds: <b style="color:#4ade80;">${h.bed_availability_verified && Number.isInteger(h.beds_general_avail) ? h.beds_general_avail : 'Unknown'}</b></div>
+        <div style="background:#0f172a; color:#f8fafc; padding:10px 14px; border-radius:10px; border:1px solid #1e293b; font-family:sans-serif; min-width:220px;">
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:4px;">
+            <span style="font-weight:700; font-size:13px; color:#34d399;">${h.name}</span>
+            <span style="font-size:9px; font-weight:800; background:${hc.isVerifiedLive ? '#065f46' : '#78350f'}; color:${hc.isVerifiedLive ? '#d1fae5' : '#fde68a'}; padding:2px 6px; border-radius:6px; white-space:nowrap;">${badgeText}</span>
+          </div>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px; font-size:11px; margin-bottom:6px;">
+            <div style="background:#1e293b; padding:4px 6px; border-radius:4px;">${t(lang, 'fac_trauma')}: <b style="color:#38bdf8;">${hc.bedsTrauma}</b></div>
+            <div style="background:#1e293b; padding:4px 6px; border-radius:4px;">${t(lang, 'fac_icu')}: <b style="color:#a78bfa;">${hc.bedsIcu}</b></div>
+            <div style="background:#1e293b; padding:4px 6px; border-radius:4px; grid-column:span 2;">${t(lang, 'fac_general')}: <b style="color:#4ade80;">${hc.bedsGeneral}</b></div>
+          </div>
+          <div style="font-size:10px; color:#cbd5e1; line-height:1.35;">
+            <div>${t(lang, 'fac_source')}: <b>${hc.sourceLabel}</b></div>
+            <div>${t(lang, 'fac_last_updated')}: <b>${hc.lastUpdatedLabel}</b></div>
+            <div style="color:#fde68a; margin-top:3px;">${t(lang, 'fac_call_to_confirm')}</div>
           </div>
         </div>
       `);
@@ -625,7 +643,7 @@ export default function MapView({
         .addTo(map.current);
       markersRef.current.endpoints.push(gpsMarker);
     }
-  }, [hospitals, fleet, incidents, selectedIncident, originCoords, destCoords, userGpsCoords, riskFilter, onSelectIncident]);
+  }, [hospitals, fleet, incidents, selectedIncident, originCoords, destCoords, userGpsCoords, riskFilter, onSelectIncident, lang]);
 
   const handleRecenterGps = () => {
     const target = vehicleLivePos || userGpsCoords;
