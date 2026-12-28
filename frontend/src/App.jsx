@@ -753,6 +753,7 @@ export default function App() {
           userGpsCoords={userGpsCoords}
           regionCenter={mapCenter}
           operatingMode={operatingMode}
+          lang={lang}
           onReportSubmitted={loadCityData}
         />
       </>
@@ -1173,6 +1174,7 @@ export default function App() {
         userGpsCoords={userGpsCoords}
         regionCenter={mapCenter}
         operatingMode={operatingMode}
+        lang={lang}
         onReportSubmitted={loadCityData}
       />
 
