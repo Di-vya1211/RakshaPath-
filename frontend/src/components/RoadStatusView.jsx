@@ -23,6 +23,7 @@ import {
   summarizeCorridorStatus,
 } from '../api/roadStatus.mjs';
 import { t } from '../api/i18n';
+import Nh107CorridorPanel from './Nh107CorridorPanel';
 
 const API_BASE =
   import.meta.env.VITE_API_BASE_URL ||
@@ -337,6 +338,9 @@ export default function RoadStatusView({
             );
           })}
         </div>
+
+        {/* NH107 Read-Only Map Preview (strictly isolated from DEMO controls below) */}
+        <Nh107CorridorPanel lang={lang} />
 
         {/* Opt-in DEMO Controls (OFF by default, never enabled in LIVE mode) */}
         {demoAllowed && (

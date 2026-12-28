@@ -96,11 +96,19 @@ export default function MapView({
   hasBottomBanner = false,
   onRequestGps = null,
   lang = 'en',
+  corridorGeoJson = null,
+  selectedSegmentId = null,
+  onSelectCorridorSegment = null,
 }) {
   const mapContainer = useRef(null);
   const map = useRef(null);
   const lastRegionRef = useRef(regionCenter);
   const markersRef = useRef({ hospitals: [], fleet: [], incidents: [], endpoints: [], vehicleBeacon: null });
+  const onSelectCorridorSegmentRef = useRef(onSelectCorridorSegment);
+  const fittedCorridorKeyRef = useRef('');
+  useEffect(() => {
+    onSelectCorridorSegmentRef.current = onSelectCorridorSegment;
+  }, [onSelectCorridorSegment]);
   const [activePopupInfo, setActivePopupInfo] = useState(null);
   const [mapStyleMode, setMapStyleMode] = useState('street'); // 'street' | 'satellite'
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -249,6 +257,48 @@ export default function MapView({
           'line-opacity': 0.55,
           'line-dasharray': [2, 2],
         },
+      });
+
+      // 4. NH107 Corridor Preview Layer (read-only GeoJSON; never affects routing)
+      map.current.addSource('nh107-corridor', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.current.addLayer({
+        id: 'nh107-corridor-selected',
+        type: 'line',
+        source: 'nh107-corridor',
+        filter: ['==', ['get', 'segment_id'], ''],
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+          'line-width': 11,
+          'line-color': '#0EA5E9',
+          'line-opacity': 0.55,
+        },
+      });
+      map.current.addLayer({
+        id: 'nh107-corridor-line',
+        type: 'line',
+        source: 'nh107-corridor',
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+          'line-width': 5,
+          'line-color': ['coalesce', ['get', 'status_color'], '#6B7280'],
+          'line-opacity': 0.95,
+        },
+      });
+      map.current.on('click', 'nh107-corridor-line', (e) => {
+        const feat = e.features?.[0];
+        const segId = feat?.id || feat?.properties?.segment_id;
+        if (segId && onSelectCorridorSegmentRef.current) {
+          onSelectCorridorSegmentRef.current(String(segId));
+        }
+      });
+      map.current.on('mouseenter', 'nh107-corridor-line', () => {
+        if (map.current) map.current.getCanvas().style.cursor = 'pointer';
+      });
+      map.current.on('mouseleave', 'nh107-corridor-line', () => {
+        if (map.current) map.current.getCanvas().style.cursor = '';
       });
     });
     } catch (err) {
@@ -644,6 +694,53 @@ export default function MapView({
       markersRef.current.endpoints.push(gpsMarker);
     }
   }, [hospitals, fleet, incidents, selectedIncident, originCoords, destCoords, userGpsCoords, riskFilter, onSelectIncident, lang]);
+
+  // 6b. Update NH107 Corridor Preview GeoJSON Layer & Selection Highlight
+  useEffect(() => {
+    const m = map.current;
+    if (!m) return;
+    const apply = () => {
+      const src = m.getSource('nh107-corridor');
+      if (!src) return;
+      const fc =
+        corridorGeoJson && Array.isArray(corridorGeoJson.features)
+          ? { type: 'FeatureCollection', features: corridorGeoJson.features }
+          : { type: 'FeatureCollection', features: [] };
+      src.setData(fc);
+      if (m.getLayer('nh107-corridor-selected')) {
+        m.setFilter('nh107-corridor-selected', ['==', ['get', 'segment_id'], selectedSegmentId || '']);
+      }
+      if (fc.features.length > 0) {
+        const key = `${fc.features.length}:${fc.features[0]?.id || ''}`;
+        if (fittedCorridorKeyRef.current !== key) {
+          fittedCorridorKeyRef.current = key;
+          const bounds = new maplibregl.LngLatBounds();
+          let added = false;
+          fc.features.forEach((f) => {
+            (f.geometry?.coordinates || []).forEach((pt) => {
+              if (Array.isArray(pt) && pt.length >= 2 && Number.isFinite(pt[0]) && Number.isFinite(pt[1])) {
+                bounds.extend([pt[0], pt[1]]);
+                added = true;
+              }
+            });
+          });
+          if (added) {
+            try {
+              m.fitBounds(bounds, { padding: 36, maxZoom: 13, duration: 500 });
+            } catch { /* ignore fit errors on unmount */ }
+          }
+        }
+      }
+    };
+    if (m.isStyleLoaded()) {
+      apply();
+      return undefined;
+    }
+    m.once('load', apply);
+    return () => {
+      try { m.off('load', apply); } catch { /* ignore */ }
+    };
+  }, [corridorGeoJson, selectedSegmentId, retryNonce]);
 
   const handleRecenterGps = () => {
     const target = vehicleLivePos || userGpsCoords;
