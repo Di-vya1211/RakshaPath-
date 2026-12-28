@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -17,6 +17,8 @@ import {
 } from 'lucide-react';
 import TurnByTurnNavigation from './TurnByTurnNavigation';
 import CivilianSafetyCard from './CivilianSafetyCard';
+import { resolveHospitalCapacity } from '../api/facilityStatus.mjs';
+import { t } from '../api/i18n';
 
 export default function IncidentPanel({
   incidents = [],
@@ -31,8 +33,14 @@ export default function IncidentPanel({
   onSelectIncident,
   onCreateIncident,
   onOverrideDispatch,
+  lang = 'en',
 }) {
   const [filter, setFilter] = useState('ALL');
+  const [clockMs, setClockMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setClockMs(Date.now()), 60000);
+    return () => clearInterval(timer);
+  }, []);
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
   const [overrideUnit, setOverrideUnit] = useState('');
   const [overrideHospital, setOverrideHospital] = useState('');
@@ -272,9 +280,19 @@ export default function IncidentPanel({
                         ? recommendation.assigned_hospital.name
                         : 'Auto-Routing'}
                     </div>
-                    <div className="text-[10px] text-emerald-300 font-mono mt-0.5">
-                      Beds: {recommendation.assigned_hospital?.beds_trauma_avail} Trauma, {recommendation.assigned_hospital?.beds_icu_avail} ICU
-                    </div>
+                    {(() => {
+                      const hc = resolveHospitalCapacity(recommendation.assigned_hospital, clockMs, lang);
+                      return (
+                        <div className="space-y-0.5 mt-0.5">
+                          <div className={`text-[10px] font-mono ${hc.isVerifiedLive ? 'text-emerald-300' : 'text-amber-300'}`}>
+                            Beds: {hc.bedsTrauma} {t(lang, 'fac_trauma')}, {hc.bedsIcu} {t(lang, 'fac_icu')}
+                          </div>
+                          <div className="text-[9px] text-slate-400">
+                            {t(lang, 'fac_source')}: {hc.sourceLabel} · {t(lang, 'fac_last_updated')}: {hc.lastUpdatedLabel}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -405,11 +423,19 @@ export default function IncidentPanel({
                         className="w-full bg-slate-900 border border-slate-800 text-xs text-white p-2 rounded-lg focus:outline-none focus:border-cyan-500"
                       >
                         <option value="">-- Keep AI Facility --</option>
-                        {(Array.isArray(hospitals) ? hospitals : []).map((h) => (
-                          <option key={h.id} value={h.id}>
-                            {h.name} (Trauma: {h.beds_trauma_avail ?? h.trauma_beds_available ?? 0}, ICU: {h.beds_icu_avail ?? h.icu_beds_available ?? 0})
-                          </option>
-                        ))}
+                        {(Array.isArray(hospitals) ? hospitals : []).map((h) => {
+                          const hc = resolveHospitalCapacity(h, clockMs, lang);
+                          const tag = hc.isDemo
+                            ? ` · ${t(lang, 'fac_demo_badge')}`
+                            : hc.isExpired
+                            ? ` · ${t(lang, 'fac_expired_badge')}`
+                            : '';
+                          return (
+                            <option key={h.id} value={h.id}>
+                              {h.name} ({t(lang, 'fac_trauma')}: {hc.bedsTrauma}, {t(lang, 'fac_icu')}: {hc.bedsIcu}{tag})
+                            </option>
+                          );
+                        })}
                       </select>
                     </div>
 
