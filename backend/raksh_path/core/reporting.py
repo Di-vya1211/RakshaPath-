@@ -221,6 +221,7 @@ def verify_field_report(
     verifier_id: str,
     verifier_role: str,
     notes: Optional[str] = None,
+    verified_water_depth_cm: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Transitions a field report to verified / rejected / duplicate.
@@ -296,13 +297,21 @@ def verify_field_report(
                     rainfall_3h_accum_mm=70.0,
                     river_surge_m=1.2,
                 )
-            observed_m = (
-                round(float(existing["water_depth_cm"]) / 100.0, 3)
-                if existing.get("water_depth_cm") is not None
-                else None
-            )
             authorized_verifiers = {"dispatcher", "commander", "admin", "district_officer", "gov_admin"}
-            is_authorized_verified = new_status == "verified" and str(verifier_role or "").lower() in authorized_verifiers
+            authorized_reporters = {"field_crew", "dispatcher", "commander", "admin", "district_officer", "gov_admin"}
+            is_authorized_verifier = new_status == "verified" and str(verifier_role or "").lower() in authorized_verifiers
+            reporter_is_authorized = str(existing.get("reporter_role") or "").lower() in authorized_reporters
+
+            if verified_water_depth_cm is not None and is_authorized_verifier:
+                observed_m = round(float(verified_water_depth_cm) / 100.0, 3)
+                measurement_verified = True
+            elif reporter_is_authorized and existing.get("water_depth_cm") is not None:
+                observed_m = round(float(existing["water_depth_cm"]) / 100.0, 3)
+                measurement_verified = is_authorized_verifier
+            else:
+                observed_m = None
+                measurement_verified = False
+
             save_ml_feedback_sample({
                 "report_id": report_id,
                 "region_id": region_id,
@@ -310,7 +319,7 @@ def verify_field_report(
                 "predicted_depth_m": predicted_depth_m,
                 "observed_depth_m": observed_m,
                 "vehicle_accessibility": existing.get("vehicle_accessibility"),
-                "label_verified": is_authorized_verified,
+                "label_verified": measurement_verified,
             })
             ml_sample_recorded = True
 
@@ -351,8 +360,10 @@ def list_reports(
     return get_field_reports(region_id=region_id, status_filter=status_filter, limit=limit)
 
 
-def list_ml_feedback(limit: int = 100) -> Dict[str, Any]:
+def list_ml_feedback(limit: int = 100, verified_only: bool = False) -> Dict[str, Any]:
     samples = get_ml_feedback_samples(limit=limit)
+    if verified_only:
+        samples = [s for s in samples if s.get("label_verified") == 1 and s.get("observed_depth_m") is not None]
     paired = [s for s in samples if s.get("predicted_depth_m") is not None and s.get("observed_depth_m") is not None]
     mae = None
     if paired:

@@ -493,3 +493,53 @@ def test_ml_feedback_label_verified_defaults_zero_and_requires_authorized_role()
     verify_field_report(r2, "verified", "disp-01", "dispatcher", "confirmed")
     s2 = next(s for s in get_ml_feedback_samples(limit=50) if s["report_id"] == r2)
     assert s2["label_verified"] == 1
+    assert s2["observed_depth_m"] == 0.35
+
+    # Citizen-entered depth without authorized measurement -> NULL and label_verified=0
+    cit_hdrs, _ = _auth_headers("cit-depth-01", "citizen")
+    r3 = client.post(
+        "/reports",
+        headers=cit_hdrs,
+        json={"region_id": "prayagraj", "hazard_type": "flooded_road", "lat": 25.4358, "lon": 81.8463, "water_depth_cm": 32},
+    ).json()["id"]
+    verify_field_report(r3, "verified", "disp-01", "dispatcher", "no measurement yet")
+    s3 = next(s for s in get_ml_feedback_samples(limit=50) if s["report_id"] == r3)
+    assert s3["observed_depth_m"] is None
+    assert s3["label_verified"] == 0
+
+
+def test_second_citizen_cannot_access_other_citizens_photo_or_voice_note():
+    owner_hdrs, _ = _auth_headers("crew-media-owner", "field_crew")
+    c2_hdrs, _ = _auth_headers("cit-media-other", "citizen")
+    disp_hdrs, _ = _auth_headers("disp-media-01", "dispatcher")
+
+    # Minimal valid PNG & OGG magic-byte headers
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    ogg_bytes = b"OggS" + b"\x00" * 16
+
+    res = client.post(
+        "/reports/field",
+        headers=owner_hdrs,
+        data={
+            "region_id": "prayagraj",
+            "report_type": "hazard",
+            "hazard_type": "flooded_road",
+            "lat": "25.4358",
+            "lon": "81.8463",
+            "description": "Private media test",
+        },
+        files={
+            "photo": ("evidence.png", png_bytes, "image/png"),
+            "voice_note": ("note.ogg", ogg_bytes, "audio/ogg"),
+        },
+    )
+    assert res.status_code == 200
+    rep = res.json()["report"]
+    photo_name = rep["photo_path"].split("/")[-1]
+    voice_name = rep["voice_note_path"].split("/")[-1]
+
+    for fname in (photo_name, voice_name):
+        assert client.get(f"/reports/media/{fname}").status_code == 401
+        assert client.get(f"/reports/media/{fname}", headers=c2_hdrs).status_code == 403
+        assert client.get(f"/reports/media/{fname}", headers=owner_hdrs).status_code == 200
+        assert client.get(f"/reports/media/{fname}", headers=disp_hdrs).status_code == 200
