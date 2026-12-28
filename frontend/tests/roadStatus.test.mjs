@@ -8,6 +8,8 @@ import {
   summarizeCorridorStatus,
   buildDemoCorridorSegments,
   fetchCorridorStatus,
+  formatRelativeTime,
+  formatRoadUpdatedAt,
 } from '../src/api/roadStatus.mjs';
 
 const NOW = Date.parse('2026-12-28T10:00:00Z');
@@ -170,4 +172,25 @@ test('fetchCorridorStatus falls back to Unknown on error and strips weather fiel
   const live = await fetchCorridorStatus(GUPTKASHI_CORRIDOR_ID);
   assert.equal(live.source, 'live');
   assert.equal('daily_rain_estimate_mm' in live.segments[0], false);
+});
+
+test('Hindi DEMO source text and relative timestamps format accurately', () => {
+  const demo = buildDemoCorridorSegments({ preset: 'expired_and_caution', enabled: true, nowMs: NOW });
+  assert.match(demo[0].source_name_hi, /^DEMO/);
+  assert.match(demo[0].source_name_hi, /[\u0900-\u097F]/);
+
+  const m30 = new Date(NOW - 30 * 60 * 1000).toISOString();
+  const h1 = new Date(NOW - 60 * 60 * 1000).toISOString();
+  const h3 = new Date(NOW - 3 * 60 * 60 * 1000).toISOString();
+  const future = new Date(NOW + 10 * 60 * 1000).toISOString();
+
+  assert.equal(formatRelativeTime(m30, { lang: 'en', nowMs: NOW }), '30m ago');
+  assert.equal(formatRelativeTime(h3, { lang: 'en', nowMs: NOW }), '3h ago');
+  assert.equal(formatRelativeTime(m30, { lang: 'hi', nowMs: NOW }), '30 मिनट पहले');
+  assert.equal(formatRelativeTime(h1, { lang: 'hi', nowMs: NOW }), '1 घंटा पहले');
+  assert.equal(formatRelativeTime(h3, { lang: 'hi', nowMs: NOW }), '3 घंटे पहले');
+  assert.equal(formatRelativeTime(future, { lang: 'hi', nowMs: NOW }), null);
+
+  assert.match(formatRoadUpdatedAt(m30, { lang: 'hi', nowMs: NOW }), /IST \(30 मिनट पहले\)$/);
+  assert.match(formatRoadUpdatedAt(h3, { lang: 'en', nowMs: NOW }), /IST \(3h ago\)$/);
 });

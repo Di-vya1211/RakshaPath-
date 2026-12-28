@@ -17,11 +17,11 @@ import {
   GUPTKASHI_CORRIDOR_ID,
   buildDemoCorridorSegments,
   fetchCorridorStatus,
+  formatRoadUpdatedAt,
   getDefaultUnknownSegments,
   resolveSegmentStatus,
   summarizeCorridorStatus,
 } from '../api/roadStatus.mjs';
-import { formatTimestamp } from '../api/reportUtils';
 import { t } from '../api/i18n';
 
 const API_BASE =
@@ -257,7 +257,7 @@ export default function RoadStatusView({
           <div className="flex items-center gap-1.5 text-[11px] text-[#737373]">
             <Clock className="w-3.5 h-3.5 shrink-0" />
             <span>
-              {t(lang, 'road_status_expiry_rule')} ({expiryHours}h)
+              {t(lang, 'road_status_expiry_rule')} ({lang === 'hi' ? `${expiryHours} घंटे` : `${expiryHours}h`})
             </span>
           </div>
         </div>
@@ -271,7 +271,12 @@ export default function RoadStatusView({
             const fromLabel = lang === 'hi' ? seg.from_hi : seg.from_name;
             const toLabel = lang === 'hi' ? seg.to_hi : seg.to_name;
             const note = lang === 'hi' ? seg.note_hi || seg.note_en : seg.note_en || seg.note_hi;
-            const tsFormatted = seg.updated_at ? formatTimestamp(seg.updated_at) : null;
+            const sourceText = seg.is_demo
+              ? t(lang, 'road_status_demo_source')
+              : seg.source_name || t(lang, 'road_status_no_source');
+            const updatedText = seg.updated_at
+              ? formatRoadUpdatedAt(seg.updated_at, { lang, nowMs })
+              : null;
 
             return (
               <section
@@ -319,14 +324,12 @@ export default function RoadStatusView({
                 <div className="pt-2 border-t border-[#F0E5DD] grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                   <div>
                     <span className="text-[#737373] font-semibold">{t(lang, 'road_status_source')}: </span>
-                    <span className="font-bold text-[#202124]">
-                      {seg.source_name || t(lang, 'road_status_no_source')}
-                    </span>
+                    <span className="font-bold text-[#202124]">{sourceText}</span>
                   </div>
                   <div className="sm:text-right">
                     <span className="text-[#737373] font-semibold">{t(lang, 'road_status_last_updated')}: </span>
                     <span className="font-bold text-[#202124]">
-                      {tsFormatted ? tsFormatted.display : t(lang, 'road_status_not_updated')}
+                      {updatedText || t(lang, 'road_status_not_updated')}
                     </span>
                   </div>
                 </div>

@@ -71,6 +71,42 @@ export function parseTimestampMs(ts) {
  * Resolves a single road segment record strictly applying timestamp & expiry safety rules.
  * Ignores any rainfall / weather fields on the record.
  */
+export function formatRelativeTime(ts, { lang = 'en', nowMs = Date.now() } = {}) {
+  const ms = parseTimestampMs(ts);
+  if (ms === null || ms > nowMs) return null;
+  const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
+  if (lang === 'hi') {
+    if (diffSec < 60) return `${diffSec} सेकंड पहले`;
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)} मिनट पहले`;
+    if (diffSec < 86400) {
+      const hours = Math.floor(diffSec / 3600);
+      return hours === 1 ? '1 घंटा पहले' : `${hours} घंटे पहले`;
+    }
+    const days = Math.floor(diffSec / 86400);
+    return `${days} दिन पहले`;
+  }
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+export function formatRoadUpdatedAt(ts, { lang = 'en', nowMs = Date.now() } = {}) {
+  const ms = parseTimestampMs(ts);
+  if (ms === null) return lang === 'hi' ? 'अमान्य' : 'Unknown';
+  const ist = new Date(ms).toLocaleString(lang === 'hi' ? 'hi-IN' : 'en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+  const rel = formatRelativeTime(ts, { lang, nowMs });
+  return rel ? `${ist} IST (${rel})` : `${ist} IST`;
+}
+
 export function resolveSegmentStatus(
   segment,
   { nowMs = Date.now(), defaultExpiryMs = DEFAULT_SEGMENT_EXPIRY_MS } = {}
@@ -196,6 +232,7 @@ export function buildDemoCorridorSegments({
 
   const minAgo = (m) => new Date(nowMs - m * 60 * 1000).toISOString();
   const demoSource = 'DEMO — Simulated advisory (not real data)';
+  const demoSourceHi = 'DEMO — नकली सलाह (असली डेटा नहीं)';
 
   if (preset === 'caution_and_closed') {
     return [
@@ -204,6 +241,7 @@ export function buildDemoCorridorSegments({
         status: 'caution',
         source_id: 'demo_bro',
         source_name: demoSource,
+        source_name_hi: demoSourceHi,
         source_type: 'official',
         updated_at: minAgo(25),
         expires_at: null,
@@ -216,6 +254,7 @@ export function buildDemoCorridorSegments({
         status: 'closed',
         source_id: 'demo_official',
         source_name: demoSource,
+        source_name_hi: demoSourceHi,
         source_type: 'official',
         updated_at: minAgo(15),
         expires_at: null,
@@ -233,6 +272,7 @@ export function buildDemoCorridorSegments({
         status: 'open',
         source_id: 'demo_field',
         source_name: demoSource,
+        source_name_hi: demoSourceHi,
         source_type: 'field_crew',
         updated_at: minAgo(20),
         expires_at: null,
@@ -245,6 +285,7 @@ export function buildDemoCorridorSegments({
         status: 'unknown',
         source_id: null,
         source_name: null,
+        source_name_hi: null,
         source_type: null,
         updated_at: null,
         expires_at: null,
@@ -262,6 +303,7 @@ export function buildDemoCorridorSegments({
       status: 'caution',
       source_id: 'demo_bro',
       source_name: demoSource,
+      source_name_hi: demoSourceHi,
       source_type: 'official',
       updated_at: minAgo(30),
       expires_at: null,
@@ -274,6 +316,7 @@ export function buildDemoCorridorSegments({
       status: 'open',
       source_id: 'demo_field',
       source_name: demoSource,
+      source_name_hi: demoSourceHi,
       source_type: 'field_crew',
       updated_at: new Date(nowMs - (DEFAULT_SEGMENT_EXPIRY_MS + 60 * 60 * 1000)).toISOString(), // 3 h old (expired!)
       expires_at: null,
