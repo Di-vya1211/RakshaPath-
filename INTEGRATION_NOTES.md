@@ -4,11 +4,47 @@
 
 ## 1. Branch, Latest Commit & PR Targeting `develop`
 - **Branch:** `feature/backend`
-- **Latest Commit ID:** `47f087f` (`47f087fc75e70e25a4603189fc7a70f182e62294`)
-- **Live Backend:** `https://rakshapath-backend-production.up.railway.app` (Railway deployment `54c46ea7-3b88-4b90-957d-bd24410c2f6a`, pinned to `47f087f`, Neon PostgreSQL 17)
-- **PR targeting `develop`:** Not yet opened from CLI (`gh` is not installed locally). Compare/open PR link:
-  https://github.com/Di-vya1211/RakshaPath-/compare/develop...feature/backend
+- **Deployed Commit ID:** `44eb2b4` (`44eb2b4c4b6edc9dbbc855d6a17985b1c9f54a4c`)
+- **Live Backend:** `https://rakshapath-backend-production.up.railway.app` (Railway deployment `58bd4f02-4349-4258-b1be-cb6c5937615e`, `[SUCCESS]`, Neon PostgreSQL 17)
+- **Persistent Volume:** `nh107-pilot-data` (`9466e9c6-b09b-4fc2-ab2e-d133857d3f7a`, 500 MB) mounted at `/data/nh107` with `RAKSHAPATH_PILOT_DIR=/data/nh107`
+- **PR targeting `develop`:** https://github.com/Di-vya1211/RakshaPath-/pull/6 *(open, not merged; CI `backend-tests` and `frontend-build` passing)*
 - **`origin/develop` HEAD:** `f1dd95c` (`Merge pull request #5 from Di-vya1211/feature/ai-ml`)
+
+---
+
+## 1b. Live NH107 Pilot, 6 ML & `verified_water_depth_cm` Verification (`44eb2b4`)
+- **Single locked monitor worker (`backend/start.sh`):** Uses `fcntl.flock` on `/data/nh107/.monitor.lock` (`--every-minutes 60`). Restarts skip duplicate workers automatically.
+  ```text
+  [start.sh] Seeded nh107_review.geojson into /data/nh107
+  [start.sh] Starting single NH107 monitor worker for /data/nh107 (60-min refresh)
+  Last attempt: published {'weather': 45, 'terrain': 45} []
+  Next check UTC: 2026-12-28T17:23:40.967946+00:00
+  ```
+- **All 6 live ML endpoints (`HTTP 200`):**
+  - `GET /api/ml/health` → `200` (`model: "rain_research_v1"`, `status: "ready"`, `inference_backend: "portable_json"`)
+  - `POST /api/ml/rainfall` → `200` (`daily_rain_estimate_mm: 0.969`, `date_ist: "2026-12-28"`)
+  - `POST /api/ml/weather` → `200` (`precipitation_mm: 28.4`, `snowfall_cm: 0.0`)
+  - `POST /api/ml/terrain` → `200` (`elevation_m: 170.0`, `slope_deg: 0.716`)
+  - `POST /api/ml/mountain` → `200` (`mode: "mountain"`)
+  - `POST /api/ml/coastal` → `200` (`mode: "coastal"`)
+- **All 3 live corridor endpoints (`HTTP 200`):**
+  ```text
+  GET /api/ml/corridor                                       -> HTTP 200 (segment_count=45, weather_available=45, terrain_available=45, unknown_count=45)
+  GET /api/ml/corridor/segments                              -> HTTP 200 (features=45)
+  GET /api/ml/corridor/segments/NH107-9579150306a1f1e7a14c   -> HTTP 200 (leg=Guptkashi-Sonprayag, status=UNKNOWN, weather=available, terrain=available)
+  ```
+- **`verified_water_depth_cm` live test (Neon):**
+  - Citizen calling `POST /reports/field/FREP-E3910DD3/verify` → `HTTP 403`
+  - Negative value (`-1`) → `HTTP 422`
+  - Authorized dispatcher (`verified_water_depth_cm: 44`) → `HTTP 200` (`ml_sample_recorded=True`), persisted `MLF-E7FBBE7EA1` with `observed_depth_m: 0.44` and `label_verified: 1`.
+  - Immediately reset to `label_verified: 0` so all 3 `TEST` rows in `ml_feedback_samples` are excluded from training data.
+- **CORS verified live:** `https://rakshapath-divya.vercel.app` → `200`, `http://localhost:5173` → `200`, `https://evil.example` → `400`.
+- **Remaining pending items:**
+  1. DB-level verification expiry (`expires_at` + auto-expiry to `UNKNOWN`).
+  2. `edge_id`-to-NH107 `segment_id` mapping.
+  3. Traveller enrolment with consent/retention, `SAFE`/`NEED_HELP`/`NO_RESPONSE`, and unacknowledged dashboard API.
+  4. Real non-demo staff accounts before switching `RAKSHAPATH_ENV` to `production`.
+  5. Review & merge PR #6 into `develop` (do not merge until reviewed).
 
 ---
 
