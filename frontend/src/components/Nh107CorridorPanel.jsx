@@ -17,6 +17,59 @@ import {
   normalizeWeatherSnapshot,
 } from '../api/nh107Corridor.mjs';
 import { t } from '../api/i18n';
+import { formatRoadUpdatedAt } from '../api/roadStatus.mjs';
+import { loadNh107CorridorCache, saveNh107CorridorCache } from '../api/offlineCache.mjs';
+
+function toRawCorridorDoc(doc, ctx) {
+  return {
+    type: 'FeatureCollection',
+    corridor: doc.corridor,
+    preview_only: doc.previewOnly,
+    dispatch_allowed: false,
+    osm_base_time: doc.osmBaseTime,
+    attribution: doc.attribution,
+    note: doc.note,
+    context: {
+      status: ctx.status,
+      forecast_window: ctx.forecastWindow,
+      start_ist: ctx.startIst,
+      end_ist: ctx.endIst,
+      requested_utc: ctx.requestedUtc,
+      source: ctx.source,
+    },
+    features: doc.features.map((f) => ({
+      type: 'Feature',
+      id: f.id,
+      geometry: f.geometry,
+      properties: {
+        ...f.properties,
+        status: f.properties.raw_status,
+        weather:
+          f.properties.weather?.status === 'available'
+            ? {
+                status: 'available',
+                precipitation_mm: f.properties.weather.precipitationMm,
+                snowfall_cm: f.properties.weather.snowfallCm,
+                peak_sampled_wind_kmh: f.properties.weather.peakWindKmh,
+                peak_gust_kmh: f.properties.weather.peakGustKmh,
+                grid_km: f.properties.weather.gridKm,
+                grid_lat: f.properties.weather.gridLat,
+                grid_lon: f.properties.weather.gridLon,
+              }
+            : f.properties.weather,
+        terrain:
+          f.properties.terrain?.status === 'available'
+            ? {
+                status: 'available',
+                elevation_m: f.properties.terrain.elevationM,
+                slope_deg: f.properties.terrain.slopeDeg,
+                local_relief_m: f.properties.terrain.localReliefM,
+              }
+            : f.properties.terrain,
+      },
+    })),
+  };
+}
 
 const BADGE_CLASSES = {
   OPEN: 'bg-emerald-50 text-emerald-800 border-emerald-300',
@@ -58,6 +111,7 @@ function errorKeyFor(code) {
 
 export default function Nh107CorridorPanel({ lang = 'en' }) {
   const [rawDoc, setRawDoc] = useState(null);
+  const [cachedSavedAt, setCachedSavedAt] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [loading, setLoading] = useState(true);
   const [legFilter, setLegFilter] = useState('ALL');
@@ -75,16 +129,36 @@ export default function Nh107CorridorPanel({ lang = 'en' }) {
       const res = await fetchNh107Segments({ signal, nowMs: Date.now() });
       if (signal?.aborted) return;
       if (!res.ok) {
-        setRawDoc(null);
-        setLoadError(res.error || 'network_error');
+        const cached = loadNh107CorridorCache();
+        const normCached = cached ? normalizeCorridorCollection(cached.doc, Date.now()) : null;
+        if (normCached?.ok) {
+          setRawDoc(normCached);
+          setCachedSavedAt(cached.savedAt);
+          setLoadError(null);
+        } else {
+          setRawDoc(null);
+          setCachedSavedAt(null);
+          setLoadError(res.error || 'network_error');
+        }
       } else {
+        saveNh107CorridorCache(toRawCorridorDoc(res, res.context));
         setRawDoc(res);
+        setCachedSavedAt(null);
       }
       setNowMs(Date.now());
     } catch (err) {
       if (signal?.aborted || err?.name === 'AbortError') return;
-      setRawDoc(null);
-      setLoadError('network_error');
+      const cached = loadNh107CorridorCache();
+      const normCached = cached ? normalizeCorridorCollection(cached.doc, Date.now()) : null;
+      if (normCached?.ok) {
+        setRawDoc(normCached);
+        setCachedSavedAt(cached.savedAt);
+        setLoadError(null);
+      } else {
+        setRawDoc(null);
+        setCachedSavedAt(null);
+        setLoadError('network_error');
+      }
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
@@ -97,18 +171,38 @@ export default function Nh107CorridorPanel({ lang = 'en' }) {
       .then((res) => {
         if (!active || controller.signal.aborted) return;
         if (!res.ok) {
-          setRawDoc(null);
-          setLoadError(res.error || 'network_error');
+          const cached = loadNh107CorridorCache();
+          const normCached = cached ? normalizeCorridorCollection(cached.doc, Date.now()) : null;
+          if (normCached?.ok) {
+            setRawDoc(normCached);
+            setCachedSavedAt(cached.savedAt);
+            setLoadError(null);
+          } else {
+            setRawDoc(null);
+            setCachedSavedAt(null);
+            setLoadError(res.error || 'network_error');
+          }
         } else {
+          saveNh107CorridorCache(toRawCorridorDoc(res, res.context));
           setRawDoc(res);
+          setCachedSavedAt(null);
           setLoadError(null);
         }
         setNowMs(Date.now());
       })
       .catch((err) => {
         if (!active || controller.signal.aborted || err?.name === 'AbortError') return;
-        setRawDoc(null);
-        setLoadError('network_error');
+        const cached = loadNh107CorridorCache();
+        const normCached = cached ? normalizeCorridorCollection(cached.doc, Date.now()) : null;
+        if (normCached?.ok) {
+          setRawDoc(normCached);
+          setCachedSavedAt(cached.savedAt);
+          setLoadError(null);
+        } else {
+          setRawDoc(null);
+          setCachedSavedAt(null);
+          setLoadError('network_error');
+        }
       })
       .finally(() => {
         if (active && !controller.signal.aborted) setLoading(false);
@@ -175,55 +269,7 @@ export default function Nh107CorridorPanel({ lang = 'en' }) {
 
   const corridor = useMemo(() => {
     if (!rawDoc) return null;
-    const rawFc = {
-      type: 'FeatureCollection',
-      corridor: rawDoc.corridor,
-      preview_only: rawDoc.previewOnly,
-      dispatch_allowed: false,
-      osm_base_time: rawDoc.osmBaseTime,
-      attribution: rawDoc.attribution,
-      note: rawDoc.note,
-      context: {
-        status: resolvedContext.status,
-        forecast_window: resolvedContext.forecastWindow,
-        start_ist: resolvedContext.startIst,
-        end_ist: resolvedContext.endIst,
-        requested_utc: resolvedContext.requestedUtc,
-        source: resolvedContext.source,
-      },
-      features: rawDoc.features.map((f) => ({
-        type: 'Feature',
-        id: f.id,
-        geometry: f.geometry,
-        properties: {
-          ...f.properties,
-          status: f.properties.raw_status,
-          weather:
-            f.properties.weather?.status === 'available'
-              ? {
-                  status: 'available',
-                  precipitation_mm: f.properties.weather.precipitationMm,
-                  snowfall_cm: f.properties.weather.snowfallCm,
-                  peak_sampled_wind_kmh: f.properties.weather.peakWindKmh,
-                  peak_gust_kmh: f.properties.weather.peakGustKmh,
-                  grid_km: f.properties.weather.gridKm,
-                  grid_lat: f.properties.weather.gridLat,
-                  grid_lon: f.properties.weather.gridLon,
-                }
-              : f.properties.weather,
-          terrain:
-            f.properties.terrain?.status === 'available'
-              ? {
-                  status: 'available',
-                  elevation_m: f.properties.terrain.elevationM,
-                  slope_deg: f.properties.terrain.slopeDeg,
-                  local_relief_m: f.properties.terrain.localReliefM,
-                }
-              : f.properties.terrain,
-        },
-      })),
-    };
-    const norm = normalizeCorridorCollection(rawFc, nowMs);
+    const norm = normalizeCorridorCollection(toRawCorridorDoc(rawDoc, resolvedContext), nowMs);
     return norm.ok ? norm : null;
   }, [rawDoc, resolvedContext, nowMs]);
 
@@ -296,6 +342,12 @@ export default function Nh107CorridorPanel({ lang = 'en' }) {
         <Info className="w-3.5 h-3.5 shrink-0" />
         <span>{t(lang, 'nh107_separate_note')}</span>
       </div>
+
+      {cachedSavedAt && (
+        <div role="status" className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-950 font-semibold">
+          {t(lang, 'offline_cached_corridor_banner')} {formatRoadUpdatedAt(cachedSavedAt, { lang, nowMs })}. {t(lang, 'offline_cached_expiry_note')}
+        </div>
+      )}
 
       {loadError ? (
         <div role="alert" className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-900 font-semibold flex items-start gap-2">

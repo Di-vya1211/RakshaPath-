@@ -26,6 +26,7 @@ import { t } from '../api/i18n';
 import Nh107CorridorPanel from './Nh107CorridorPanel';
 import SafetyCheckinCard from './SafetyCheckinCard';
 import { API_BASE_URL } from '../api/config.mjs';
+import { loadRoadStatusCache, saveRoadStatusCache } from '../api/offlineCache.mjs';
 
 const API_BASE = API_BASE_URL;
 
@@ -75,7 +76,8 @@ export default function RoadStatusView({
   onBackHome = () => {},
 }) {
   const [liveSegments, setLiveSegments] = useState(() => getDefaultUnknownSegments());
-  const [feedSource, setFeedSource] = useState('unavailable'); // 'live' | 'unavailable' | 'loading'
+  const [feedSource, setFeedSource] = useState('unavailable'); // 'live' | 'cached' | 'unavailable'
+  const [cachedSavedAt, setCachedSavedAt] = useState(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [showDemo, setShowDemo] = useState(false);
   const [demoPreset, setDemoPreset] = useState('expired_and_caution');
@@ -89,13 +91,36 @@ export default function RoadStatusView({
         apiBase: API_BASE,
       });
       if (signal?.aborted) return;
-      setLiveSegments(result.segments);
-      setFeedSource(result.source);
+      if (result.source === 'live') {
+        saveRoadStatusCache(result.segments);
+        setLiveSegments(result.segments);
+        setFeedSource('live');
+        setCachedSavedAt(null);
+      } else {
+        const cached = loadRoadStatusCache();
+        if (cached) {
+          setLiveSegments(cached.segments);
+          setFeedSource('cached');
+          setCachedSavedAt(cached.savedAt);
+        } else {
+          setLiveSegments(result.segments);
+          setFeedSource('unavailable');
+          setCachedSavedAt(null);
+        }
+      }
       setNowMs(Date.now());
     } catch (err) {
       if (signal?.aborted || err?.name === 'AbortError') return;
-      setLiveSegments(getDefaultUnknownSegments());
-      setFeedSource('unavailable');
+      const cached = loadRoadStatusCache();
+      if (cached) {
+        setLiveSegments(cached.segments);
+        setFeedSource('cached');
+        setCachedSavedAt(cached.savedAt);
+      } else {
+        setLiveSegments(getDefaultUnknownSegments());
+        setFeedSource('unavailable');
+        setCachedSavedAt(null);
+      }
       setNowMs(Date.now());
     } finally {
       if (!signal?.aborted) setIsRefreshing(false);
@@ -111,14 +136,37 @@ export default function RoadStatusView({
     })
       .then((result) => {
         if (!active || controller.signal.aborted) return;
-        setLiveSegments(result.segments);
-        setFeedSource(result.source);
+        if (result.source === 'live') {
+          saveRoadStatusCache(result.segments);
+          setLiveSegments(result.segments);
+          setFeedSource('live');
+          setCachedSavedAt(null);
+        } else {
+          const cached = loadRoadStatusCache();
+          if (cached) {
+            setLiveSegments(cached.segments);
+            setFeedSource('cached');
+            setCachedSavedAt(cached.savedAt);
+          } else {
+            setLiveSegments(result.segments);
+            setFeedSource('unavailable');
+            setCachedSavedAt(null);
+          }
+        }
         setNowMs(Date.now());
       })
       .catch((err) => {
         if (!active || controller.signal.aborted || err?.name === 'AbortError') return;
-        setLiveSegments(getDefaultUnknownSegments());
-        setFeedSource('unavailable');
+        const cached = loadRoadStatusCache();
+        if (cached) {
+          setLiveSegments(cached.segments);
+          setFeedSource('cached');
+          setCachedSavedAt(cached.savedAt);
+        } else {
+          setLiveSegments(getDefaultUnknownSegments());
+          setFeedSource('unavailable');
+          setCachedSavedAt(null);
+        }
         setNowMs(Date.now());
       });
     const tick = setInterval(() => setNowMs(Date.now()), 60000);
@@ -248,7 +296,16 @@ export default function RoadStatusView({
 
           <p className="text-sm font-bold text-[#202124]">{overallMessage}</p>
 
-          {!isDemoActive && feedSource !== 'live' && (
+          {!isDemoActive && feedSource === 'cached' && cachedSavedAt && (
+            <div role="status" className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 font-semibold flex items-start gap-2">
+              <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <span>
+                {t(lang, 'offline_cached_road_banner')} {formatRoadUpdatedAt(cachedSavedAt, { lang, nowMs })}. {t(lang, 'offline_cached_expiry_note')}
+              </span>
+            </div>
+          )}
+
+          {!isDemoActive && feedSource === 'unavailable' && (
             <div className="p-2.5 rounded-xl bg-white/80 border border-[#F0E5DD] text-xs text-[#737373] flex items-start gap-2">
               <Info className="w-4 h-4 text-[#E87532] shrink-0 mt-0.5" />
               <span>{t(lang, 'road_status_backend_unavailable')}</span>

@@ -256,6 +256,9 @@ const TRANSLATIONS = {
     checkin_queue_title: 'Queued check-ins (not sent yet)',
     checkin_retry_btn: 'Retry',
     checkin_clear_btn: 'Clear',
+    offline_cached_road_banner: 'Offline cached road status — saved at',
+    offline_cached_corridor_banner: 'Offline cached NH107 preview — saved at',
+    offline_cached_expiry_note: 'Expired updates still revert to Unknown / EXPIRED.',
   },
   hi: {
     nav_home: 'होम',
@@ -501,6 +504,9 @@ const TRANSLATIONS = {
     checkin_queue_title: 'कतार में चेक-इन (अभी भेजे नहीं गए)',
     checkin_retry_btn: 'पुनः प्रयास करें',
     checkin_clear_btn: 'हटाएँ',
+    offline_cached_road_banner: 'ऑफ़लाइन सहेजी गई सड़क स्थिति — सहेजने का समय',
+    offline_cached_corridor_banner: 'ऑफ़लाइन सहेजा गया NH107 पूर्वावलोकन — सहेजने का समय',
+    offline_cached_expiry_note: 'पुराने अपडेट अभी भी अज्ञात / समाप्त हो जाते हैं।',
   },
   bn: {
     nav_home: 'হোম',
