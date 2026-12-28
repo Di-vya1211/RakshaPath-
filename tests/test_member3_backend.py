@@ -497,6 +497,7 @@ def test_ml_feedback_label_verified_defaults_zero_and_requires_authorized_role()
 
     # Citizen-entered depth without authorized measurement -> NULL and label_verified=0
     cit_hdrs, _ = _auth_headers("cit-depth-01", "citizen")
+    disp_hdrs, _ = _auth_headers("disp-depth-01", "dispatcher")
     r3 = client.post(
         "/reports",
         headers=cit_hdrs,
@@ -506,6 +507,33 @@ def test_ml_feedback_label_verified_defaults_zero_and_requires_authorized_role()
     s3 = next(s for s in get_ml_feedback_samples(limit=50) if s["report_id"] == r3)
     assert s3["observed_depth_m"] is None
     assert s3["label_verified"] == 0
+
+    # Negative verified_water_depth_cm rejected with 422
+    bad_depth = client.post(
+        f"/reports/field/{r3}/verify",
+        headers=disp_hdrs,
+        json={"status": "verified", "notes": "invalid", "verified_water_depth_cm": -5},
+    )
+    assert bad_depth.status_code == 422
+
+    # Citizen cannot call verify endpoint (403)
+    cit_verify = client.post(
+        f"/reports/field/{r3}/verify",
+        headers=cit_hdrs,
+        json={"status": "verified", "notes": "spoof", "verified_water_depth_cm": 40},
+    )
+    assert cit_verify.status_code == 403
+
+    # Authorized dispatcher submitting verified_water_depth_cm via HTTP sets observed_depth_m & label_verified=1
+    ok_depth = client.post(
+        f"/reports/field/{r3}/verify",
+        headers=disp_hdrs,
+        json={"status": "verified", "notes": "staff measured 42cm", "verified_water_depth_cm": 42},
+    )
+    assert ok_depth.status_code == 200
+    s4 = next(s for s in get_ml_feedback_samples(limit=50) if s["report_id"] == r3)
+    assert s4["observed_depth_m"] == 0.42
+    assert s4["label_verified"] == 1
 
 
 def test_second_citizen_cannot_access_other_citizens_photo_or_voice_note():

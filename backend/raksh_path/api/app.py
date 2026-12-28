@@ -2179,6 +2179,7 @@ def verify_field_report_endpoint(
             verifier_id=user["sub"],
             verifier_role=user["role"],
             notes=req.notes,
+            verified_water_depth_cm=req.verified_water_depth_cm,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
