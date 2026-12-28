@@ -1020,7 +1020,7 @@ async def get_live_weather_and_river(region_id: str = Query("prayagraj")):
 @app.post("/api/route")
 def compute_backend_route(payload: Dict[str, Any]):
     """
-    Computes flood-safe emergency corridor vs naive shortest route on the backend road graph.
+    Compute preview routes on the backend graph. Road access is unverified.
     Accepts either lat/lon coordinates or region node coordinates.
     """
     region_id = payload.get("region_id", "prayagraj")
@@ -1065,61 +1065,20 @@ def compute_backend_route(payload: Dict[str, Any]):
             status_code=400,
             detail={
                 "message": res.get("message", "No route found"),
-                "both_routes_closed": bool(res.get("both_routes_closed", True)),
+                "both_routes_closed": None, "preview_only": True, "is_road_verified": False,
             },
         )
-    prim = res["primary_route"]
-    has_distinct = bool(res.get("has_distinct_backup", False))
-    bak = res.get("backup_route") if has_distinct else None
-    graph_source = res.get("graph_source", "city_road_network")
-    is_road_verified = graph_source == "city_road_network"
-    prim_passable = prim["overall_reliability_pct"] >= 50 and prim.get("min_segment_passability", 1.0) >= 0.45
-    if not prim_passable:
-        prim_grade = "ROUTE BLOCKED"
-    elif prim["overall_reliability_pct"] >= 85:
-        prim_grade = "GRADE A - OPTIMAL"
-    else:
-        prim_grade = "GRADE B - CAUTION"
-
-    bak_passable = bool(bak and bak["overall_reliability_pct"] >= 50 and bak.get("min_segment_passability", 1.0) >= 0.45)
-
     from raksh_path.core.travel_modes import detect_travel_context
+    from raksh_path.core.route_preview import route_preview
+
     context = detect_travel_context(selected_mode=str(payload.get("travel_mode") or "auto"),
                                     region_id=region_id)
     return {
         "success": True,
         "travel_context": context,
-        "both_routes_closed": False,
         "source": "fastapi_backend_router",
-        "graph_source": graph_source,
-        "is_road_verified": is_road_verified,
-        "has_distinct_backup": bool(res.get("has_distinct_backup", False)),
-        "shared_crossings": res.get("shared_crossings", []),
-        "shares_critical_crossing": bool(res.get("shares_critical_crossing", False)),
-        "data_quality": "verified_road_graph" if is_road_verified else "estimated_shifted_graph",
-        "safe_corridor": {
-            "coordinates": prim["coordinates"],
-            "total_distance_km": prim["total_distance_km"],
-            "estimated_transit_time_min": prim["total_duration_minutes"],
-            "average_risk_multiplier": round(100.0 / max(10.0, prim["overall_reliability_pct"]), 2),
-            "safety_grade": prim_grade,
-            "is_fully_passable": prim_passable,
-            "status_reason": prim.get("status_reason", "Evaluated on city road network"),
-            "segments": prim.get("segments", []),
-        },
-        "shortest_naive": {
-            "coordinates": bak["coordinates"],
-            "total_distance_km": bak["total_distance_km"],
-            "estimated_transit_time_min": bak["total_duration_minutes"],
-            "average_risk_multiplier": round(100.0 / max(10.0, bak["overall_reliability_pct"]), 2),
-            "is_fully_passable": bak_passable,
-            "status_reason": bak.get("status_reason", "Alternative corridor"),
-        } if bak else None,
-        "comparison": {
-            "distance_diff_km": round(max(0.0, prim["total_distance_km"] - bak["total_distance_km"]), 2) if bak else 0.0,
-            "risk_reduction_pct": round(max(0.0, prim["overall_reliability_pct"] - bak["overall_reliability_pct"]), 1) if bak else 0.0,
-            "hazards_avoided_count": len(updater.blocked_reports),
-        },
+        **route_preview(res, (payload.get("origin_lat"), payload.get("origin_lon")),
+                        (payload.get("dest_lat"), payload.get("dest_lon"))),
     }
 
 

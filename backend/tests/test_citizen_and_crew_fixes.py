@@ -43,7 +43,10 @@ def test_route_geometry_and_step_sums_match():
         )
         assert res.status_code == 200, f"{rid} failed: {res.text}"
         data = res.json()
-        assert data["is_road_verified"] is True
+        assert data["graph_source"] == "city_road_network"
+        assert data["is_road_verified"] is False
+        assert data["preview_only"] is True
+        assert data["safe_corridor"]["is_fully_passable"] is not True
         sc = data["safe_corridor"]
         segs = sc["segments"]
         assert len(segs) >= 1
