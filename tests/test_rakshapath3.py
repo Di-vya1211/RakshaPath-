@@ -286,16 +286,23 @@ def test_operating_modes_and_predictive_route_alerts():
         assert r_live.status_code == 200
         assert r_live.json()["mode"] == "live"
 
-        # Predictive route alerts in hybrid/simulation mode produce structured alerts with uncertainty
+        live = client.get("/predictions/route-alerts?region_id=prayagraj").json()
+        assert live["data_sufficiency"] == "insufficient"
+        assert live["alerts"] == []
+
+        # Hybrid previews must be explicitly labelled even with live inputs.
         client.post("/mode", headers={"Authorization": f"Bearer {cmd_tok}"}, json={"mode": "hybrid", "reason": "Restore hybrid"})
         alerts_resp = client.get("/predictions/route-alerts?region_id=prayagraj&hour=2.0").json()
         assert alerts_resp["success"] is True
-        assert alerts_resp["data_sufficiency"] == "sufficient"
-        if alerts_resp["alerts"]:
-            first = alerts_resp["alerts"][0]
-            assert "affected_corridor" in first
-            assert "model_uncertainty" in first
-            assert "recommended_alternative_route" in first
+        assert alerts_resp["data_sufficiency"] == "demo_only"
+        assert alerts_resp["is_synthetic"] is True
+        assert alerts_resp["alerts_count"] == len(alerts_resp["alerts"])
+        for alert in alerts_resp["alerts"]:
+            assert "affected_corridor" in alert
+            assert alert["is_synthetic"] is True
+            assert alert["evidence_tier"] == "scenario_preview"
+            assert alert["model_uncertainty"]["uncertainty_pct"] is None
+            assert alert["recommended_alternative_route"] is None
     finally:
         mode_manager.set_mode("hybrid", actor="test_cleanup")
 

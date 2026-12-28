@@ -1,0 +1,45 @@
+location_id,city,state,latitude,longitude,region_type
+1,Agra,Uttar Pradesh,27.1767,78.0081,Plains
+2,Hathras,Uttar Pradesh,27.595,78.0529,Plains
+3,Aligarh,Uttar Pradesh,27.8974,78.088,Plains
+4,Lucknow,Uttar Pradesh,26.8467,80.9462,Urban
+5,Delhi,Delhi,28.6139,77.209,Urban
+6,Gurugram,Haryana,28.4595,77.0266,Urban
+7,Jaipur,Rajasthan,26.9124,75.7873,Urban
+8,Varanasi,Uttar Pradesh,25.3176,82.9739,River Basin
+9,Prayagraj,Uttar Pradesh,25.4358,81.8463,River Basin
+10,Patna,Bihar,25.5941,85.1376,River Basin
+11,Guwahati,Assam,26.1445,91.7362,River Basin
+12,Dibrugarh,Assam,27.4728,94.912,River Basin
+13,Manali,Himachal Pradesh,32.2396,77.1887,Mountain
+14,Shimla,Himachal Pradesh,31.1048,77.1734,Mountain
+15,Mandi,Himachal Pradesh,31.7087,76.932,Mountain
+16,Kullu,Himachal Pradesh,31.9579,77.1095,Mountain
+17,Dehradun,Uttarakhand,30.3165,78.0322,Foothills
+18,Mussoorie,Uttarakhand,30.4598,78.0644,Mountain
+19,Joshimath,Uttarakhand,30.5506,79.5656,Mountain
+20,Kedarnath,Uttarakhand,30.7346,79.0669,Mountain
+21,Gangtok,Sikkim,27.3389,88.6065,Mountain
+22,Darjeeling,West Bengal,27.041,88.2663,Mountain
+23,Mumbai,Maharashtra,19.076,72.8777,Coastal
+24,Chennai,Tamil Nadu,13.0827,80.2707,Coastal
+25,Kochi,Kerala,9.9312,76.2673,Coastal
+26,Puri,Odisha,19.8135,85.8312,Coastal
+27,Visakhapatnam,Andhra Pradesh,17.6868,83.2185,Coastal
+28,Panaji,Goa,15.4909,73.8278,Coastal
+29,Mangaluru,Karnataka,12.9141,74.856,Coastal
+30,Shillong,Meghalaya,25.5788,91.8933,Hill Region
+31,Cherrapunji,Meghalaya,25.2702,91.7323,Hill Region
+32,Munnar,Kerala,10.0889,77.0595,Western Ghats
+33,Kalpetta,Kerala,11.608,76.083,Western Ghats
+34,Bengaluru,Karnataka,12.9716,77.5946,Urban
+35,Hyderabad,Telangana,17.385,78.4867,Urban
+36,Pune,Maharashtra,18.5204,73.8567,Urban
+37,Kolkata,West Bengal,22.5726,88.3639,Urban
+38,Ahmedabad,Gujarat,23.0225,72.5714,Urban
+39,Jaisalmer,Rajasthan,26.9157,70.9083,Desert
+40,Bikaner,Rajasthan,28.0229,73.3119,Desert
+41,Leh,Ladakh,34.1526,77.5771,High Altitude
+42,Kargil,Ladakh,34.5539,76.1349,High Altitude
+43,Sri Vijaya Puram,Andaman and Nicobar Islands,11.6234,92.7265,Island
+44,Kavaratti,Lakshadweep,10.5593,72.6358,Island
