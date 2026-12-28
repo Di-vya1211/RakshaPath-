@@ -166,9 +166,20 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+def _allowed_cors_origins() -> List[str]:
+    origins = ["http://localhost:5173"]
+    frontend_url = os.environ.get("FRONTEND_URL", "").strip()
+    if frontend_url:
+        for item in frontend_url.split(","):
+            cleaned = item.strip().rstrip("/")
+            if cleaned and cleaned not in origins:
+                origins.append(cleaned)
+    return origins
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_allowed_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -408,7 +419,11 @@ def switch_assigned_role(
     user: Dict[str, Any] = Depends(get_current_user),
 ):
     target_role = normalize_role(payload.get("role"))
-    assigned = [normalize_role(r) for r in (user.get("roles") or [user.get("role", "citizen")])]
+    db_rec = get_user_record(user["sub"])
+    if db_rec:
+        assigned = [normalize_role(r) for r in (db_rec.get("roles") or ["citizen"])]
+    else:
+        assigned = [normalize_role(r) for r in (user.get("roles") or [user.get("role", "citizen")])]
     if target_role not in assigned:
         append_chained_audit(
             actor_id=user["sub"],
@@ -1928,18 +1943,30 @@ def civilian_sos_report(req: CivilianSOSRequest, request: Request):
         data_origin="live",
     )
 
+    sos_message = sos_res.get("message") or "DEMO ONLY: no emergency services have been contacted. If you are in danger, call 112 now."
+    is_demo_sos = bool(sos_res.get("is_demo", True))
+    real_dispatch = bool(sos_res.get("real_dispatch", False))
+
     ws_manager.broadcast_sync(
         event_type="citizen.report",
-        payload={"incident": inc_data, "sos_id": inc_id},
+        payload={
+            "incident": inc_data,
+            "sos_id": inc_id,
+            "message": sos_message,
+            "is_demo": is_demo_sos,
+            "real_dispatch": real_dispatch,
+        },
         region_id=req.region_id,
     )
 
     return {
         "success": True,
         "sos_id": inc_id,
-        "message": "Civilian SOS registered. Emergency dispatch alerted.",
         "incident": inc_data,
         **sos_res,
+        "message": sos_message,
+        "is_demo": is_demo_sos,
+        "real_dispatch": real_dispatch,
     }
 
 
@@ -2138,13 +2165,38 @@ async def create_field_report(
     return {"success": True, "report": saved}
 
 
+def _sanitize_report_for_viewer(r: Dict[str, Any], user: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Masks other citizens' identity, client_report_id, and exact GPS for non-staff callers."""
+    staff_roles = {
+        "field_crew", "dispatcher", "commander", "admin",
+        "transport_officer", "district_officer", "depot_manager", "gov_admin",
+        "company_admin", "safety_officer", "fleet_manager",
+    }
+    role = user.get("role") if user else None
+    is_staff = bool(role in staff_roles)
+    is_owner = bool(user and user.get("sub") and r.get("reporter_id") == user.get("sub"))
+    item = dict(r)
+    if not is_staff and not is_owner:
+        if item.get("lat") is not None:
+            item["lat"] = round(float(item["lat"]), 2)
+        if item.get("lon") is not None:
+            item["lon"] = round(float(item["lon"]), 2)
+        item["gps_precision"] = "area_masked"
+        item["reporter_id"] = "redacted"
+        item["reporter_callsign"] = "Citizen"
+        item.pop("client_report_id", None)
+    return item
+
+
 @app.get("/reports/field")
 def list_field_reports_endpoint(
     region_id: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
     limit: int = Query(100, ge=1, le=500),
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ):
-    return {"success": True, "reports": list_reports(region_id=region_id, status_filter=status, limit=limit)}
+    rows = list_reports(region_id=region_id, status_filter=status, limit=limit)
+    return {"success": True, "reports": [_sanitize_report_for_viewer(r, user) for r in rows]}
 
 
 @app.post("/reports/field/{report_id}/verify")
@@ -2325,19 +2377,9 @@ def list_public_reports(
     limit: int = Query(100, ge=1, le=500),
     user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ):
-    """Public feed masks exact GPS to ~1 km (2 decimals); staff roles receive full coordinates."""
-    is_staff = bool(user and user.get("role") in ("field_crew", "dispatcher", "commander", "admin"))
+    """Public feed masks exact GPS to ~1 km (2 decimals) and redacts other citizens' PII."""
     rows = list_reports(region_id=region_id, status_filter=status, limit=limit)
-    sanitized = []
-    for r in rows:
-        item = dict(r)
-        if not is_staff:
-            if item.get("lat") is not None:
-                item["lat"] = round(float(item["lat"]), 2)
-            if item.get("lon") is not None:
-                item["lon"] = round(float(item["lon"]), 2)
-            item["gps_precision"] = "area_masked"
-        sanitized.append(item)
+    sanitized = [_sanitize_report_for_viewer(r, user) for r in rows]
     return {"success": True, "reports": sanitized}
 
 

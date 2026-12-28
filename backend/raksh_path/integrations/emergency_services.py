@@ -198,6 +198,12 @@ class EmergencyServicesHub:
 
         cad_112_live = bool(os.environ.get("CAD_112_API_URL", "").strip())
         cad_108_live = bool(os.environ.get("CAD_108_API_URL", "").strip())
+        is_demo_sos = not (cad_112_live or cad_108_live)
+        sos_message = (
+            "DEMO ONLY: no emergency services have been contacted. If you are in danger, call 112 now."
+            if is_demo_sos
+            else "SOS forwarded to configured official emergency endpoint. If you are in danger, also call 112 now."
+        )
 
         sos_record = {
             "id": sos_id,
@@ -210,7 +216,10 @@ class EmergencyServicesHub:
             "emergency_contacts": emergency_contacts or [],
             "user_confirmed": True,
             "gps_permission": gps_permission,
-            "delivery_status": "dispatched_to_rakshapath_command" + ("_and_official_cad" if (cad_112_live or cad_108_live) else "_demo_cad"),
+            "delivery_status": "demo_only_no_emergency_services_contacted" if is_demo_sos else "forwarded_to_official_cad",
+            "is_demo": is_demo_sos,
+            "real_dispatch": not is_demo_sos,
+            "message": sos_message,
             "share_token": share_token,
             "data_origin": data_origin,
             "created_at": now.isoformat(),
@@ -219,7 +228,12 @@ class EmergencyServicesHub:
 
         ws_manager.broadcast_sync(
             event_type="sos.created",
-            payload=sos_record,
+            payload={
+                **sos_record,
+                "message": sos_message,
+                "is_demo": is_demo_sos,
+                "real_dispatch": not is_demo_sos,
+            },
             region_id=region_id,
             data_origin=data_origin,
         )
@@ -232,6 +246,9 @@ class EmergencyServicesHub:
         return {
             "success": True,
             "sos_id": sos_id,
+            "message": sos_message,
+            "is_demo": is_demo_sos,
+            "real_dispatch": not is_demo_sos,
             "delivery_status": sos_record["delivery_status"],
             "official_cad_bridge": {
                 "112_erss": "live_authorized" if cad_112_live else "demonstration_adapter_call_112_directly",

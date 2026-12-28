@@ -18,7 +18,7 @@ from raksh_path.realtime.ws_manager import EVENT_ROLE_MATRIX, ALL_13_ROLES
 from raksh_path.db.database import is_jti_revoked_in_db, get_user_by_id
 
 
-client = TestClient(app)
+client = TestClient(app, client=("member3-tests", 50200))
 
 
 def _auth_headers(user_id: str, role: str, org_id: str = None, jur_id: str = None):
@@ -358,3 +358,86 @@ def test_company_registration_employee_fleet_api_keys_and_isolation():
 
     USER_STORE.pop(admin_uid_a, None)
     USER_STORE.pop(admin_uid_b, None)
+
+
+def test_sos_demo_wording_and_flags():
+    res = client.post(
+        "/civilian/sos",
+        json={
+            "region_id": "prayagraj",
+            "lat": 25.4358,
+            "lon": 81.8463,
+            "hazard_type": "flooded_road",
+            "user_confirmed": True,
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["message"] == "DEMO ONLY: no emergency services have been contacted. If you are in danger, call 112 now."
+    assert data["is_demo"] is True
+    assert data["real_dispatch"] is False
+    assert "Emergency dispatch alerted" not in str(data)
+
+
+def test_citizen_cannot_switch_to_unapproved_official_role():
+    uid = f"cit-lock-{uuid.uuid4().hex[:6]}"
+    reg = client.post(
+        "/auth/register",
+        json={"user_id": uid, "display_name": "Test Citizen", "password": "SafePassword123"},
+    )
+    assert reg.status_code == 201
+    login = client.post(
+        "/auth/login",
+        json={"user_id": uid, "password": "SafePassword123", "role": "citizen"},
+    )
+    assert login.status_code == 200
+    hdrs = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    for target in ("field_crew", "dispatcher", "commander", "admin"):
+        sw = client.post("/auth/switch-role", headers=hdrs, json={"role": target})
+        assert sw.status_code == 403, f"Citizen should not switch to {target}"
+    USER_STORE.pop(uid, None)
+
+
+def test_reports_privacy_redaction_and_cors():
+    owner_hdrs, _ = _auth_headers("cit-owner-01", "citizen")
+    other_hdrs, _ = _auth_headers("cit-other-02", "citizen")
+    created = client.post(
+        "/reports",
+        headers=owner_hdrs,
+        json={
+            "region_id": "prayagraj",
+            "lat": 25.435812,
+            "lon": 81.846391,
+            "hazard_type": "waterlogging",
+            "description": "Private citizen report test",
+        },
+    )
+    assert created.status_code == 200
+    rep_id = created.json()["id"]
+
+    # Another citizen sees redacted identity & area-masked coordinates
+    pub_res = client.get("/reports?region_id=prayagraj&limit=500", headers=other_hdrs)
+    assert pub_res.status_code == 200
+    match = next(r for r in pub_res.json()["reports"] if r["id"] == rep_id)
+    assert match["reporter_id"] == "redacted"
+    assert match["reporter_callsign"] == "Citizen"
+    assert "client_report_id" not in match
+    assert match["gps_precision"] == "area_masked"
+
+    field_res = client.get("/reports/field?region_id=prayagraj&limit=500", headers=other_hdrs)
+    assert field_res.status_code == 200
+    fmatch = next(r for r in field_res.json()["reports"] if r["id"] == rep_id)
+    assert fmatch["reporter_id"] == "redacted"
+    assert fmatch["gps_precision"] == "area_masked"
+
+    # CORS allows localhost:5173 and does not reflect arbitrary origin
+    ok_cors = client.options(
+        "/health/live",
+        headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET"},
+    )
+    assert ok_cors.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    bad_cors = client.options(
+        "/health/live",
+        headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"},
+    )
+    assert bad_cors.headers.get("access-control-allow-origin") is None
