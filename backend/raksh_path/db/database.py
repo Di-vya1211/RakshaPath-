@@ -563,13 +563,29 @@ def save_incident(incident: Dict[str, Any]) -> None:
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT OR REPLACE INTO incidents (
+        INSERT INTO incidents (
             id, region_id, lat, lon, incident_type, severity,
             required_specialty, description, status, disaster_type,
             claimed_by, claimed_at, lock_expires_at, data_origin,
             contact_phone, resolved_at
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            region_id = excluded.region_id,
+            lat = excluded.lat,
+            lon = excluded.lon,
+            incident_type = excluded.incident_type,
+            severity = excluded.severity,
+            required_specialty = excluded.required_specialty,
+            description = excluded.description,
+            status = excluded.status,
+            disaster_type = excluded.disaster_type,
+            claimed_by = excluded.claimed_by,
+            claimed_at = excluded.claimed_at,
+            lock_expires_at = excluded.lock_expires_at,
+            data_origin = excluded.data_origin,
+            contact_phone = excluded.contact_phone,
+            resolved_at = excluded.resolved_at
     """, (
         incident["id"],
         incident.get("region_id", "prayagraj"),
@@ -798,13 +814,28 @@ def save_reoptimization_proposal(proposal: Dict[str, Any]) -> Dict[str, Any]:
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT OR REPLACE INTO reoptimization_proposals (
+        INSERT INTO reoptimization_proposals (
             id, region_id, incident_id, original_unit_id, original_hospital_id,
             proposed_unit_id, proposed_hospital_id, reason, original_eta_min,
             proposed_eta_min, eta_improvement_min, reliability_gain_pct,
             confirmation_status, decided_by, created_at, decided_at
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            region_id = excluded.region_id,
+            incident_id = excluded.incident_id,
+            original_unit_id = excluded.original_unit_id,
+            original_hospital_id = excluded.original_hospital_id,
+            proposed_unit_id = excluded.proposed_unit_id,
+            proposed_hospital_id = excluded.proposed_hospital_id,
+            reason = excluded.reason,
+            original_eta_min = excluded.original_eta_min,
+            proposed_eta_min = excluded.proposed_eta_min,
+            eta_improvement_min = excluded.eta_improvement_min,
+            reliability_gain_pct = excluded.reliability_gain_pct,
+            confirmation_status = excluded.confirmation_status,
+            decided_by = excluded.decided_by,
+            decided_at = excluded.decided_at
     """, (
         proposal["id"], proposal["region_id"], proposal["incident_id"],
         proposal["original_unit_id"], proposal["original_hospital_id"],
@@ -1013,12 +1044,27 @@ def upsert_sensor_node(node: Dict[str, Any]) -> None:
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT OR REPLACE INTO sensor_nodes (
+        INSERT INTO sensor_nodes (
             id, name, sensor_type, region_id, basin_id, state, district,
             lat, lon, gateway_id, status, last_heartbeat_at,
             warning_threshold_m, danger_threshold_m, metadata_json
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            sensor_type = excluded.sensor_type,
+            region_id = excluded.region_id,
+            basin_id = excluded.basin_id,
+            state = excluded.state,
+            district = excluded.district,
+            lat = excluded.lat,
+            lon = excluded.lon,
+            gateway_id = excluded.gateway_id,
+            status = excluded.status,
+            last_heartbeat_at = excluded.last_heartbeat_at,
+            warning_threshold_m = excluded.warning_threshold_m,
+            danger_threshold_m = excluded.danger_threshold_m,
+            metadata_json = excluded.metadata_json
     """, (
         node["id"], node["name"], node["sensor_type"], node["region_id"],
         node.get("basin_id"), node.get("state"), node.get("district"),
@@ -1107,11 +1153,23 @@ def upsert_shelter(shelter: Dict[str, Any]) -> Dict[str, Any]:
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT OR REPLACE INTO shelters (
+        INSERT INTO shelters (
             id, name, region_id, district, lat, lon,
             capacity_total, capacity_used, facilities_json, status, contact, updated_at
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            region_id = excluded.region_id,
+            district = excluded.district,
+            lat = excluded.lat,
+            lon = excluded.lon,
+            capacity_total = excluded.capacity_total,
+            capacity_used = excluded.capacity_used,
+            facilities_json = excluded.facilities_json,
+            status = excluded.status,
+            contact = excluded.contact,
+            updated_at = excluded.updated_at
     """, (
         shelter["id"], shelter["name"], shelter["region_id"], shelter.get("district"),
         shelter["lat"], shelter["lon"], shelter["capacity_total"],
@@ -1172,11 +1230,20 @@ def upsert_location_share(share: Dict[str, Any]) -> Dict[str, Any]:
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT OR REPLACE INTO location_shares (
+        INSERT INTO location_shares (
             token, sos_id, lat, lon, accuracy_m, authorized_contacts_json,
             active, updated_at, expires_at
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(token) DO UPDATE SET
+            sos_id = excluded.sos_id,
+            lat = excluded.lat,
+            lon = excluded.lon,
+            accuracy_m = excluded.accuracy_m,
+            authorized_contacts_json = excluded.authorized_contacts_json,
+            active = excluded.active,
+            updated_at = excluded.updated_at,
+            expires_at = excluded.expires_at
     """, (
         share["token"], share.get("sos_id"), share["lat"], share["lon"],
         share.get("accuracy_m"), json.dumps(share.get("authorized_contacts") or []),
