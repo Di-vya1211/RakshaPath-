@@ -24,10 +24,9 @@ import {
 } from '../api/roadStatus.mjs';
 import { t } from '../api/i18n';
 import Nh107CorridorPanel from './Nh107CorridorPanel';
+import { API_BASE_URL } from '../api/config.mjs';
 
-const API_BASE =
-  import.meta.env.VITE_API_BASE_URL ||
-  (import.meta.env.PROD ? 'https://rakshapath-backend-production.up.railway.app' : 'http://localhost:8000');
+const API_BASE = API_BASE_URL;
 
 const STATUS_META = {
   open: {

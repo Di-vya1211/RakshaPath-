@@ -12,6 +12,8 @@
  * - DEMO road status data must never be mixed into NH107 segments.
  */
 
+import { CORRIDOR_BASE_PATH } from './config.mjs';
+
 export const NH107_STATUS_COLORS = {
   OPEN: '#16A34A',
   CAUTION: '#D97706',
@@ -288,7 +290,7 @@ function mapHttpError(status) {
   return 'server_error';
 }
 
-export async function fetchNh107Summary({ signal, basePath = '/api/ml/corridor', nowMs = Date.now() } = {}) {
+export async function fetchNh107Summary({ signal, basePath = CORRIDOR_BASE_PATH, nowMs = Date.now() } = {}) {
   try {
     const res = await fetch(basePath, { signal, credentials: 'omit' });
     if (!res.ok) return { ok: false, status: res.status, error: mapHttpError(res.status) };
@@ -312,7 +314,7 @@ export async function fetchNh107Summary({ signal, basePath = '/api/ml/corridor',
   }
 }
 
-export async function fetchNh107Segments({ signal, basePath = '/api/ml/corridor', nowMs = Date.now() } = {}) {
+export async function fetchNh107Segments({ signal, basePath = CORRIDOR_BASE_PATH, nowMs = Date.now() } = {}) {
   try {
     const res = await fetch(`${basePath}/segments`, { signal, credentials: 'omit' });
     if (!res.ok) return { ok: false, status: res.status, error: mapHttpError(res.status) };
@@ -324,7 +326,7 @@ export async function fetchNh107Segments({ signal, basePath = '/api/ml/corridor'
   }
 }
 
-export async function fetchNh107SegmentById(segmentId, { signal, basePath = '/api/ml/corridor', nowMs = Date.now() } = {}) {
+export async function fetchNh107SegmentById(segmentId, { signal, basePath = CORRIDOR_BASE_PATH, nowMs = Date.now() } = {}) {
   const cleanId = String(segmentId || '').trim();
   if (!cleanId) return { ok: false, error: 'not_found' };
   try {

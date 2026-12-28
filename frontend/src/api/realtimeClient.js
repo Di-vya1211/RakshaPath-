@@ -4,7 +4,9 @@
  * event_id deduplication, and BroadcastChannel multi-tab fallback when backend is offline.
  */
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? 'https://rakshapath-backend-production.up.railway.app' : 'http://localhost:8000');
+import { API_BASE_URL } from './config.mjs';
+
+const API_BASE = API_BASE_URL;
 const WS_BASE = API_BASE.replace(/^http/i, 'ws');
 
 class RakshaRealtimeClient {

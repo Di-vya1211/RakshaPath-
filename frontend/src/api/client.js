@@ -16,8 +16,9 @@ import { realtimeClient } from './realtimeClient';
 import { haversineKm, computeConsistentEta } from './reportUtils';
 import { scoreAndRankAlternatives } from './navigationUtils';
 import { getVehicleNavProfile, computeVehicleEtaMin } from './vehicleNavigation';
+import { API_BASE_URL } from './config.mjs';
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? 'https://rakshapath-backend-production.up.railway.app' : 'http://localhost:8000');
+const API_BASE = API_BASE_URL;
 const OSRM_BASE = import.meta.env.VITE_OSRM_BASE_URL || 'https://router.project-osrm.org';
 const AUTH_STORAGE_KEY = 'rakshapath_verified_v2';
 const OFFLINE_REPORTS_KEY = 'rakshapath_offline_field_reports';
