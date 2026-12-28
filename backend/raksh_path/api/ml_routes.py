@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from raksh_path.core import regional_forecast as regional
 from raksh_path.core import feature_engineering as features
+from raksh_path.api.pilot_routes import pilot_router
 
 log = logging.getLogger(__name__)
 
@@ -121,6 +122,8 @@ async def mountain(p: Point):
 async def coastal(p: Point):
     return await _region("coastal", p)
 
+
+router.include_router(pilot_router)
 
 preview = FastAPI(title="RakshaPath local rainfall research")
 preview.include_router(router)
