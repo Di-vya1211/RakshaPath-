@@ -6,7 +6,7 @@ export default function MissionReportModal({
   onClose,
   routeData,
   selectedState = 'Uttar Pradesh',
-  selectedDistrict = 'Lucknow',
+  selectedDistrict = '',
   originName = 'Origin Checkpoint',
   destName = 'Destination Hospital',
   vehicleType = 'ambulance',

@@ -32,7 +32,7 @@ export default function CivilianSOSModal({
   currentUser,
   isOpen = false,
   onClose = () => {},
-  regionId = 'lucknow',
+  regionId = null,
   disasterType = 'flood',
   userGpsCoords = null,
   regionCenter = null,

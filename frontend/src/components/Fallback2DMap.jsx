@@ -13,7 +13,7 @@ const risk = {
 };
 
 export default function Fallback2DMap({
-  regionCenter = [80.9462, 26.8467],
+  regionCenter = [78.9629, 20.5937],
   routeData = null,
   hospitals = [],
   incidents = [],

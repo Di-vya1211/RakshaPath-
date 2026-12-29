@@ -113,7 +113,7 @@ export default function HomeInputView({
   onChangeDebrisLevel,
   hospitals = [],
   incidents = [],
-  mapCenter = [80.9462, 26.8467],
+  mapCenter = null,
   operatingMode = 'hybrid',
   activeTrip = null,
   onResumeTrip = null,
@@ -168,10 +168,11 @@ export default function HomeInputView({
 
   // Fetch suggested hazard when auto-detect is selected or location changes
   useEffect(() => {
+    const preset = currentCityId ? CITY_PRESETS.find((c) => c.id === currentCityId) : null;
+    const lat = userGpsCoords ? userGpsCoords[1] : preset?.coords?.[1] ?? null;
+    const lon = userGpsCoords ? userGpsCoords[0] : preset?.coords?.[0] ?? null;
+    if (lat == null || lon == null) return undefined;
     let active = true;
-    const preset = CITY_PRESETS.find((c) => c.id === currentCityId);
-    const lat = userGpsCoords ? userGpsCoords[1] : preset?.coords?.[1] || 26.8467;
-    const lon = userGpsCoords ? userGpsCoords[0] : preset?.coords?.[0] || 80.9462;
     api
       .suggestHazard({
         region_id: currentCityId,

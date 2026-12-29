@@ -75,8 +75,10 @@ if (maplibregl.setWorkerUrl) {
   maplibregl.setWorkerUrl(maplibreWorkerUrl);
 }
 
+const NEUTRAL_INDIA_CENTER = [78.9629, 20.5937];
+
 export default function MapView({
-  regionCenter = [80.9462, 26.8467],
+  regionCenter = null,
   routeData = null,
   hospitals = [],
   fleet = [],
@@ -170,8 +172,8 @@ export default function MapView({
           },
         ],
       },
-      center: regionCenter,
-      zoom: 12.5,
+      center: Array.isArray(regionCenter) ? regionCenter : NEUTRAL_INDIA_CENTER,
+      zoom: Array.isArray(regionCenter) ? 12.5 : 4.6,
       pitch: 10,
     });
 

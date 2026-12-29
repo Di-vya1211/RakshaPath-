@@ -257,30 +257,34 @@ export const api = {
     }
   },
 
-  getNodes: async (region = 'lucknow') => {
+  getNodes: async (region = null) => {
+    if (!region) return [];
     try {
-      const data = await apiFetch(`/nodes?region_id=${region}`, {}, 1200);
+      const data = await apiFetch(`/nodes?region_id=${encodeURIComponent(region)}`, {}, 1200);
       return Array.isArray(data) ? data : (data.features || data.nodes || []);
     } catch {
-      const preset = CITY_PRESETS.find((p) => p.id === region) || CITY_PRESETS[2];
+      const preset = CITY_PRESETS.find((p) => p.id === region);
+      if (!preset) return [];
       return Object.entries(NETWORK_NODES)
         .filter(([_, d]) => d.district === preset.district)
         .map(([id, d]) => ({ id, ...d }));
     }
   },
 
-  getHospitals: async (region = 'lucknow') => {
+  getHospitals: async (region = null) => {
+    if (!region) return [];
     try {
-      const data = await apiFetch(`/hospitals?region_id=${region}`, {}, 1200);
+      const data = await apiFetch(`/hospitals?region_id=${encodeURIComponent(region)}`, {}, 1200);
       const list = Array.isArray(data) ? data : (data.hospitals || []);
       return list.map((h) => ({
         ...h,
-        beds_trauma_avail: h.trauma_beds_available ?? h.beds_trauma_avail ?? 12,
-        beds_icu_avail: h.icu_beds_available ?? h.beds_icu_avail ?? 15,
-        beds_general_avail: h.general_beds_available ?? h.beds_general_avail ?? 60,
+        beds_trauma_avail: h.trauma_beds_available ?? h.beds_trauma_avail ?? null,
+        beds_icu_avail: h.icu_beds_available ?? h.beds_icu_avail ?? null,
+        beds_general_avail: h.general_beds_available ?? h.beds_general_avail ?? null,
       }));
     } catch {
-      const preset = CITY_PRESETS.find((p) => p.id === region) || CITY_PRESETS[2];
+      const preset = CITY_PRESETS.find((p) => p.id === region);
+      if (!preset) return [];
       const SEED_CAPACITIES = {
         UP_AGRA_HOSP: { trauma: 24, icu: 28, general: 128 },
         UP_SGPGI_LKO: { trauma: 26, icu: 39, general: 150 },
@@ -342,12 +346,14 @@ export const api = {
     });
   },
 
-  getFleet: async (region = 'lucknow') => {
+  getFleet: async (region = null) => {
+    if (!region) return [];
     try {
-      const data = await apiFetch(`/fleet?region_id=${region}`, {}, 1200);
+      const data = await apiFetch(`/fleet?region_id=${encodeURIComponent(region)}`, {}, 1200);
       return Array.isArray(data) ? data : (data.fleet || []);
     } catch {
-      const preset = CITY_PRESETS.find((p) => p.id === region) || CITY_PRESETS[1];
+      const preset = CITY_PRESETS.find((p) => p.id === region);
+      if (!preset) return [];
       return INITIAL_RESCUE_FLEET.filter((u) => u.state === preset.state || u.district === preset.district).map((u) => ({
         ...u,
         unit_id: u.id,
@@ -359,9 +365,10 @@ export const api = {
 
   // ----------------- INCIDENTS & COLLABORATION -----------------
 
-  getIncidents: async (region = 'lucknow', disasterType = 'flood', options = {}) => {
+  getIncidents: async (region = null, disasterType = 'flood', options = {}) => {
+    if (!region) return [];
     try {
-      const data = await apiFetch(`/incidents?region_id=${region}&disaster_type=${disasterType}`, {}, 1500);
+      const data = await apiFetch(`/incidents?region_id=${encodeURIComponent(region)}&disaster_type=${encodeURIComponent(disasterType)}`, {}, 1500);
       return Array.isArray(data) ? data : (data.incidents || []);
     } catch {
       if (options.liveOnly) return [];
@@ -544,7 +551,7 @@ export const api = {
             disaster_type: reportPayload.hazard_type || 'flood',
             severity: Number(reportPayload.severity || 3),
             description: reportPayload.description || reportPayload.title || 'Citizen hazard observation',
-            region_id: reportPayload.region_id || 'lucknow',
+            region_id: reportPayload.region_id || undefined,
           });
           const remaining = api.getOfflineFieldReports().filter((x) => x.client_report_id !== clientReportId);
           localStorage.setItem(OFFLINE_REPORTS_KEY, JSON.stringify(remaining));

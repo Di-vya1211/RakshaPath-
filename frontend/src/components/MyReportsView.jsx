@@ -30,12 +30,12 @@ import { t } from '../api/i18n';
 export default function MyReportsView({
   onSelectCity,
   lang = 'en',
-  currentCityId = 'lucknow',
-  selectedState = 'Uttar Pradesh',
-  selectedDistrict = 'Lucknow',
+  currentCityId = null,
+  selectedState = '',
+  selectedDistrict = '',
   disasterType = 'flood',
   incidents = [],
-  mapCenter = [80.9462, 26.8467],
+  mapCenter = null,
   onRefreshIncidents = () => {},
 }) {
   const [hazardType, setHazardType] = useState('waterlogging');

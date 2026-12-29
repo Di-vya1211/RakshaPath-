@@ -186,8 +186,8 @@ export default function App() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
-  // Core City & Hazard State
-  const [currentCityId, setCurrentCityId] = useState('lucknow');
+  // Core City & Hazard State (never assume a city before GPS consent or user selection)
+  const [currentCityId, setCurrentCityId] = useState(null);
   const [disasterType, setDisasterType] = useState('auto');
   const [isCivilianMode, setIsCivilianMode] = useState(false);
   const [wsStatus, setWsStatus] = useState('disconnected');
@@ -195,9 +195,9 @@ export default function App() {
   const [realtimeTick, setRealtimeTick] = useState(0);
   const [liveCrewDispatch, setLiveCrewDispatch] = useState(null);
 
-  // Selected Territory & Endpoints (both originNodeId and destNodeId default to null until user selects)
-  const [selectedState, setSelectedState] = useState('Uttar Pradesh');
-  const [selectedDistrict, setSelectedDistrict] = useState('Lucknow');
+  // Selected Territory & Endpoints (all default to empty/null until GPS or user selection)
+  const [selectedState, setSelectedState] = useState('');
+  const [selectedDistrict, setSelectedDistrict] = useState('');
   const [originNodeId, setOriginNodeId] = useState(null);
   const [destNodeId, setDestNodeId] = useState(null);
   const [customRouteEndpoints, setCustomRouteEndpoints] = useState(null);
@@ -219,7 +219,7 @@ export default function App() {
   const [hospitals, setHospitals] = useState([]);
   const [fleet, setFleet] = useState([]);
   const [incidents, setIncidents] = useState([]);
-  const [mapCenter, setMapCenter] = useState([80.9462, 26.8467]);
+  const [mapCenter, setMapCenter] = useState(null);
 
   // Modals & Telemetry
 
@@ -528,6 +528,7 @@ export default function App() {
 
   // Real-time WebSocket Connection & Event Listeners
   useEffect(() => {
+    if (!currentCityId) return undefined;
     const sess = api.getSession();
     realtimeClient.connect({ token: sess?.access_token || null, regionId: currentCityId });
 

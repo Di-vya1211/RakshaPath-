@@ -26,7 +26,7 @@ import { getDevicePosition, watchDevicePosition, getGeolocationPermissionState }
 import { deriveUnitVehicleProfile, deriveRouteStatus, getDisplayEta, getRouteState, suggestVehicleAccessibility } from '../api/reportUtils';
 
 export default function FleetTerminalView({
-  currentCityId = 'lucknow',
+  currentCityId = null,
   routeData,
   hospitals,
   fleet,

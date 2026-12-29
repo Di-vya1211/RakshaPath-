@@ -14,7 +14,7 @@ import { api } from '../api/client';
 import { formatTimestampIST } from '../api/reportUtils';
 
 export default function OpsStatusView({
-  regionId = 'lucknow',
+  regionId = null,
   operatingMode = 'hybrid',
   onModeChanged = () => {},
   wsStatus = 'disconnected',
