@@ -17,6 +17,7 @@ import { haversineKm, computeConsistentEta } from './reportUtils';
 import { scoreAndRankAlternatives } from './navigationUtils';
 import { getVehicleNavProfile, computeVehicleEtaMin } from './vehicleNavigation';
 import { API_BASE_URL } from './config.mjs';
+import { buildFieldReportFormData, extractBackendReportId } from './reportPayload.mjs';
 
 const API_BASE = API_BASE_URL;
 const OSRM_BASE = import.meta.env.VITE_OSRM_BASE_URL || 'https://router.project-osrm.org';
@@ -519,60 +520,31 @@ export const api = {
   },
 
   submitFieldReport: async (reportPayload, photoFile = null, voiceBlob = null) => {
-    if (
-      reportPayload?.lat == null ||
-      reportPayload?.lon == null ||
-      !Number.isFinite(Number(reportPayload.lat)) ||
-      !Number.isFinite(Number(reportPayload.lon))
-    ) {
-      throw new Error('Report location (GPS or approximate area) is required before submitting.');
-    }
-    const clientReportId = reportPayload.client_report_id || `REP-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const form = new FormData();
-    Object.entries({ ...reportPayload, client_report_id: clientReportId }).forEach(([k, v]) => {
-      if (v !== undefined && v !== null) form.append(k, String(v));
+    const sessionUser = api.getSession()?.user || null;
+    const { form, clientReportId } = buildFieldReportFormData(reportPayload, {
+      sessionUser,
+      photoFile,
+      voiceBlob,
     });
-    if (photoFile) form.append('photo', photoFile);
-    if (voiceBlob) form.append('voice_note', voiceBlob, 'voice_note.webm');
 
-    try {
-      const res = await apiFetch('/reports/field', { method: 'POST', body: form }, 6000);
-      // Remove from offline queue if it existed
-      const remaining = api.getOfflineFieldReports().filter((x) => x.client_report_id !== clientReportId);
-      localStorage.setItem(OFFLINE_REPORTS_KEY, JSON.stringify(remaining));
-      return res;
-    } catch (err) {
-      if (err?.status === 403 && reportPayload.report_type === 'citizen_observation') {
-        try {
-          const inc = await api.createIncident({
-            lat: Number(reportPayload.lat),
-            lon: Number(reportPayload.lon),
-            incident_type: reportPayload.hazard_type || 'flooded_road',
-            disaster_type: reportPayload.hazard_type || 'flood',
-            severity: Number(reportPayload.severity || 3),
-            description: reportPayload.description || reportPayload.title || 'Citizen hazard observation',
-            region_id: reportPayload.region_id || undefined,
-          });
-          const remaining = api.getOfflineFieldReports().filter((x) => x.client_report_id !== clientReportId);
-          localStorage.setItem(OFFLINE_REPORTS_KEY, JSON.stringify(remaining));
-          return { success: true, report: { ...reportPayload, id: inc.id || clientReportId, verification_status: 'pending' } };
-        } catch {
-          // fall through to offline queue if incident endpoint also fails
-        }
-      }
-      if ([400, 401, 403, 422].includes(err?.status)) {
-        throw err;
-      }
-      const queued = api.queueOfflineFieldReport({
-        ...reportPayload,
-        client_report_id: clientReportId,
-        sync_error: err.message || 'Network unavailable',
-      });
-      if (!localFieldReports.some((x) => x.client_report_id === clientReportId)) {
-        localFieldReports.unshift({ ...queued, verification_status: 'pending_offline' });
-      }
-      return { success: true, queued_offline: true, report: queued };
+    const res = await apiFetch('/reports/field', { method: 'POST', body: form }, 8000);
+    const reportId = extractBackendReportId(res);
+    if (!res?.success || !reportId) {
+      throw new Error(
+        res?.detail ||
+          res?.message ||
+          'Backend did not return a confirmed report ID. Report was NOT marked as submitted.'
+      );
     }
+    const remaining = api.getOfflineFieldReports().filter((x) => x.client_report_id !== clientReportId);
+    localStorage.setItem(OFFLINE_REPORTS_KEY, JSON.stringify(remaining));
+    return {
+      ...res,
+      report: {
+        ...(res.report || {}),
+        id: reportId,
+      },
+    };
   },
 
   removeOfflineFieldReport: (clientReportId) => {

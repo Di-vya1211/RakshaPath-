@@ -20,6 +20,11 @@ import {
 import { api } from '../api/client';
 import { getDevicePosition } from '../api/geolocation';
 import { t } from '../api/i18n';
+import {
+  parseWaterDepthCm,
+  formatWaterDepthDisplay,
+  extractBackendReportId,
+} from '../api/reportPayload.mjs';
 
 /**
  * Citizen & Field Report Center (#/reports)
@@ -190,11 +195,8 @@ export default function MyReportsView({
   };
 
   const isWaterHazard = hazardType === 'flooded_road' || hazardType === 'waterlogging';
-  const parsedDepth = !isWaterHazard || waterDepthCm === '' || waterDepthCm === 'unknown' ? null : Number(waterDepthCm);
-  const isDepthValid =
-    !isWaterHazard ||
-    parsedDepth === null ||
-    (Number.isFinite(parsedDepth) && parsedDepth >= 0 && parsedDepth <= 300);
+  const parsedDepth = !isWaterHazard ? null : parseWaterDepthCm(waterDepthCm);
+  const isDepthValid = !isWaterHazard || parsedDepth === null || !Number.isNaN(parsedDepth);
   const CONDITION_TO_SEVERITY = {
     completely_blocked: 5,
     partially_blocked: 4,
@@ -226,19 +228,20 @@ export default function MyReportsView({
     setFeedback(null);
     try {
       const hazardLabel = (hazardType || 'waterlogging').replace(/_/g, ' ');
-      const depthNum = parsedDepth ?? 0;
       const sevNum = CONDITION_TO_SEVERITY[roadCondition] || 3;
+      const areaLabel = [selectedDistrict, selectedState].filter(Boolean).join(', ');
       const descParts = [
         landmarkText.trim() ? `Location/Landmark: ${landmarkText.trim()}` : '',
-        notes.trim() || `${hazardLabel} (${roadCondition.replace(/_/g, ' ')}) in ${selectedDistrict}, ${selectedState}`,
+        notes.trim() || `${hazardLabel} (${roadCondition.replace(/_/g, ' ')})${areaLabel ? ` in ${areaLabel}` : ''}`,
       ].filter(Boolean);
       const payloadObj = {
-        region_id: currentCityId,
+        region_id: currentCityId || undefined,
         report_type: 'citizen_observation',
         hazard_type: hazardType,
-        title: `${hazardLabel.charAt(0).toUpperCase() + hazardLabel.slice(1)}${isWaterHazard && parsedDepth != null ? ` (${depthNum} cm)` : ''}`,
-        district: selectedDistrict,
-        water_depth_cm: depthNum,
+        title: `${hazardLabel.charAt(0).toUpperCase() + hazardLabel.slice(1)}${isWaterHazard && parsedDepth != null ? ` (${parsedDepth} cm)` : ''}`,
+        district: selectedDistrict || undefined,
+        // Keep unknown/blank water depth as null — NEVER substitute 0 cm.
+        water_depth_cm: parsedDepth,
         vehicle_accessibility: sevNum >= 4 ? 'impassable' : 'passable_with_caution',
         severity: sevNum,
         road_condition: roadCondition,
@@ -249,29 +252,31 @@ export default function MyReportsView({
         reported_at: new Date().toISOString(),
       };
 
-      if(!officialLogin){
-        if(!['team','practice'].includes(destination))throw Error('Check your workspace access first.');
-        await routeReport(payloadObj,photoFile,voiceBlob);
-      }else{
-      const res = await api.submitFieldReport(payloadObj, photoFile, voiceBlob);
-      setOfflineQueue(api.getOfflineFieldReports());
-
-      if (res.queued_offline) {
-        setFeedback({ ok: true, text: 'Saved to offline queue — will sync automatically when online.' });
+      if (!officialLogin) {
+        if (!['team', 'practice'].includes(destination)) {
+          throw Error('Verified backend login is disabled. Check VITE_VERIFIED_LOGIN and VITE_API_BASE_URL.');
+        }
+        await routeReport(payloadObj, photoFile, voiceBlob);
       } else {
-        const createdRep = res.report || {
-          id: `REP-${Date.now()}`,
+        const res = await api.submitFieldReport(payloadObj, photoFile, voiceBlob);
+        setOfflineQueue(api.getOfflineFieldReports());
+        const backendId = extractBackendReportId(res);
+        if (!backendId) {
+          throw new Error('Backend did not return a report ID. Submission NOT confirmed.');
+        }
+        const createdRep = {
+          ...(res.report || {}),
+          id: backendId,
           ...payloadObj,
           notes: payloadObj.description,
-          verification_status: 'pending',
-          created_at: payloadObj.reported_at,
+          verification_status: res.report?.verification_status || 'pending',
+          created_at: res.report?.created_at || payloadObj.reported_at,
         };
         setReports((prev) => [createdRep, ...prev.filter((x) => x.id !== createdRep.id)]);
         setFeedback({
           ok: true,
-          text: `Report submitted (${createdRep.id}). Status: pending verification.`,
+          text: `Report saved on backend (ID: ${backendId}). Status: pending verification.`,
         });
-      }
       }
       // Reset form on success to prevent duplicate submissions
       setNotes('');
@@ -315,7 +320,7 @@ export default function MyReportsView({
             <a href="#/business" className="underline font-bold text-orange-900">Team workspace →</a>
             <h1 className="font-display text-2xl font-extrabold text-[#202124]">{t(lang, 'reports_title')}</h1>
             <p className="text-sm text-[#737373] mt-0.5">
-              Report flooded roads, blockages or debris in {selectedDistrict}. Follow Field Crew and Dispatcher updates below.
+              Report flooded roads, blockages or debris{selectedDistrict ? ` in ${selectedDistrict}` : ''}. Follow Field Crew and Dispatcher updates below.
             </p>
           </div>
           {offlineQueue.filter((q) => q.sync_status !== 'rejected').length > 0 && (
@@ -338,7 +343,20 @@ export default function MyReportsView({
 
       <div className="max-w-4xl mx-auto px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
         <form onSubmit={handleSubmit} className="lg:col-span-6 raksha-card p-5 space-y-4">
-          <h2 className="font-display text-base font-extrabold text-[#202124]">Submit a New Hazard Report</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-base font-extrabold text-[#202124]">Submit a New Hazard Report</h2>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase border ${
+                officialLogin
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                  : 'bg-amber-100 text-amber-950 border-amber-400'
+              }`}
+            >
+              {officialLogin
+                ? lang === 'hi' ? 'लाइव बैकएंड' : 'LIVE BACKEND'
+                : lang === 'hi' ? 'DEMO अभ्यास (बैकएंड पर नहीं जाएगा)' : 'DEMO PRACTICE (not sent to backend)'}
+            </span>
+          </div>
 
           {feedback && (
             <div
@@ -568,7 +586,7 @@ export default function MyReportsView({
               {offlineQueue.map((q) => {
                 const displayTitle =
                   q.title ||
-                  `${(q.hazard_type || 'flooded_road').replace(/_/g, ' ')} (${q.water_depth_cm ?? 0} cm)`;
+                  `${(q.hazard_type || 'flooded_road').replace(/_/g, ' ')} (${formatWaterDepthDisplay(q.water_depth_cm, lang)})`;
                 return (
                   <div key={q.client_report_id} className="raksha-card p-3.5 border-yellow-300 bg-yellow-50/50 space-y-1.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
@@ -681,13 +699,15 @@ export default function MyReportsView({
                           {Number(r.lat).toFixed(4)}, {Number(r.lon).toFixed(4)}
                         </span>
                       )}
-                      {r.water_depth_cm > 0 && <span>Water: {r.water_depth_cm} cm</span>}
+                      <span>
+                        {lang === 'hi' ? 'पानी:' : 'Water:'} {formatWaterDepthDisplay(r.water_depth_cm, lang)}
+                      </span>
                     </div>
                   </div>
                 );
               })}
 
-              {!lookup&&incidents.length>0&&<h3 className="font-bold text-sm">Other area alerts · {selectedDistrict}</h3>}
+              {!lookup&&incidents.length>0&&<h3 className="font-bold text-sm">Other area alerts{selectedDistrict ? ` · ${selectedDistrict}` : ''}</h3>}
               {!lookup&&incidents.slice(0, 5).map((inc) => (
                 <div key={inc.id} className="raksha-card p-4 space-y-1">
                   <div className="flex items-center justify-between gap-2">
