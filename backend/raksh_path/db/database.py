@@ -267,7 +267,7 @@ def init_db() -> None:
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS field_reports (
             id TEXT PRIMARY KEY,
-            client_report_id TEXT UNIQUE,
+            client_report_id TEXT,
             region_id TEXT NOT NULL,
             reporter_id TEXT NOT NULL,
             reporter_callsign TEXT NOT NULL,
@@ -295,6 +295,13 @@ def init_db() -> None:
     _ensure_column(cursor, "field_reports", "workflow_stage", "TEXT DEFAULT 'Reported'")
     _ensure_column(cursor, "field_reports", "track", "TEXT DEFAULT 'standard'")
     _ensure_column(cursor, "field_reports", "assigned_to_user_id", "TEXT")
+    cursor.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_field_reports_reporter_client_id
+        ON field_reports(reporter_id, client_report_id)
+        WHERE reporter_id IS NOT NULL
+          AND reporter_id NOT IN ('', 'guest-anon', 'citizen_public', 'anonymous')
+          AND client_report_id IS NOT NULL
+    """)
     _ensure_column(cursor, "field_reports", "assigned_to_role", "TEXT DEFAULT 'field_crew'")
     _ensure_column(cursor, "field_reports", "updated_at", "TEXT")
 
@@ -953,39 +960,63 @@ def get_crew_telemetry_history(unit_id: str, limit: int = 50) -> List[Dict[str, 
 
 # ----------------- FIELD REPORTS & ML FEEDBACK -----------------
 
+_ANONYMOUS_REPORTER_IDS = {"", "guest-anon", "citizen_public", "anonymous"}
+
+
 def save_field_report(report: Dict[str, Any]) -> Dict[str, Any]:
     conn = get_db_connection()
-    cursor = conn.cursor()
-    client_id = report.get("client_report_id")
-    if client_id:
-        cursor.execute("SELECT * FROM field_reports WHERE client_report_id = ?", (client_id,))
-        existing = cursor.fetchone()
-        if existing:
-            conn.close()
-            return dict(existing)
+    try:
+        cursor = conn.cursor()
+        client_id = report.get("client_report_id")
+        reporter_id = str(report.get("reporter_id") or "").strip()
+        is_authenticated_reporter = bool(reporter_id and reporter_id not in _ANONYMOUS_REPORTER_IDS)
 
-    cursor.execute("""
-        INSERT INTO field_reports (
-            id, client_report_id, region_id, reporter_id, reporter_callsign, reporter_role,
-            report_type, hazard_type, u_node, v_node, lat, lon, water_depth_cm,
-            vehicle_accessibility, severity, description, photo_path, voice_note_path,
-            verification_status, verified_by, verified_at, verification_notes, data_origin, created_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        report["id"], client_id, report["region_id"], report["reporter_id"],
-        report["reporter_callsign"], report["reporter_role"], report["report_type"],
-        report["hazard_type"], report.get("u_node"), report.get("v_node"),
-        report.get("lat"), report.get("lon"), report.get("water_depth_cm"),
-        report.get("vehicle_accessibility"), report.get("severity", 3),
-        report.get("description"), report.get("photo_path"), report.get("voice_note_path"),
-        report.get("verification_status", "pending"), report.get("verified_by"),
-        report.get("verified_at"), report.get("verification_notes"),
-        report.get("data_origin", "live"), report.get("created_at", _utc_now()),
-    ))
-    conn.commit()
-    conn.close()
-    return report
+        # Deduplicate client_report_id ONLY for the same authenticated reporter.
+        # Anonymous callers are never deduplicated against existing rows to prevent cross-user leakage.
+        if client_id and is_authenticated_reporter:
+            cursor.execute(
+                "SELECT * FROM field_reports WHERE client_report_id = ? AND reporter_id = ?",
+                (client_id, reporter_id),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                return dict(existing)
+
+        cursor.execute("""
+            INSERT INTO field_reports (
+                id, client_report_id, region_id, reporter_id, reporter_callsign, reporter_role,
+                report_type, hazard_type, u_node, v_node, lat, lon, water_depth_cm,
+                vehicle_accessibility, severity, description, photo_path, voice_note_path,
+                verification_status, verified_by, verified_at, verification_notes, data_origin, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            report["id"], client_id, report["region_id"], report["reporter_id"],
+            report["reporter_callsign"], report["reporter_role"], report["report_type"],
+            report["hazard_type"], report.get("u_node"), report.get("v_node"),
+            report.get("lat"), report.get("lon"), report.get("water_depth_cm"),
+            report.get("vehicle_accessibility"), report.get("severity", 3),
+            report.get("description"), report.get("photo_path"), report.get("voice_note_path"),
+            report.get("verification_status", "pending"), report.get("verified_by"),
+            report.get("verified_at"), report.get("verification_notes"),
+            report.get("data_origin", "live"), report.get("created_at", _utc_now()),
+        ))
+        conn.commit()
+        return report
+    finally:
+        conn.close()
+
+
+def delete_field_report(report_id: str) -> None:
+    """Removes a newly inserted report row when atomic workflow initialization fails."""
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM report_workflow_history WHERE report_id = ?", (report_id,))
+        cursor.execute("DELETE FROM field_reports WHERE id = ?", (report_id,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def get_field_reports(

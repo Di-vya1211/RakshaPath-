@@ -135,6 +135,17 @@ def test_official_id_verification_workflow():
 
 
 def test_standard_reporting_workflow_and_notifications():
+    from raksh_path.core.security import hash_password, save_user_record
+    save_user_record({
+        "user_id": "dst-01",
+        "display_name": "TEST District Officer",
+        "roles": ["district_officer"],
+        "jurisdiction_id": "prayagraj",
+        "status": "active",
+        "is_demo": True,
+        "id_verification_status": "verified",
+        "password_hash": hash_password("TestPass123!"),
+    })
     cit_hdrs, _ = _auth_headers("cit-wf-01", "citizen")
     crew_hdrs, _ = _auth_headers("crew-amb-01", "field_crew", jur_id="prayagraj")
     disp_hdrs, _ = _auth_headers("disp-ems-01", "dispatcher", jur_id="prayagraj")
@@ -189,6 +200,7 @@ def test_standard_reporting_workflow_and_notifications():
         json={"next_stage": "Assigned"},
     )
     assert no_note.status_code == 200
+    assigned_disp_id = None
     for hdrs, stage, note, ev_ref in steps[1:]:
         body = {"next_stage": stage}
         if note:
@@ -198,6 +210,8 @@ def test_standard_reporting_workflow_and_notifications():
         r = client.post(f"/api/v1/workflow/reports/{report_id}/transition", headers=hdrs, json=body)
         assert r.status_code == 200, f"Failed at {stage}: {r.text}"
         assert r.json()["report"]["workflow_stage"] == stage
+        if stage == "Field verified":
+            assigned_disp_id = r.json()["report"]["assigned_to_user_id"]
 
     # Timeline records all 9 entries (Reported + 8 transitions)
     tl = client.get(f"/api/v1/workflow/reports/{report_id}/timeline", headers=adm_hdrs)
@@ -205,12 +219,13 @@ def test_standard_reporting_workflow_and_notifications():
     assert tl.json()["current_stage"] == "Resolved"
     assert len(tl.json()["history"]) == 9
 
-    # Notifications exist and mark read
-    notifs = client.get("/api/v1/notifications", headers=disp_hdrs)
+    # Notifications exist for the assigned dispatcher and mark read
+    notif_disp_hdrs, _ = _auth_headers(assigned_disp_id or "disp-ems-01", "dispatcher", jur_id="prayagraj")
+    notifs = client.get("/api/v1/notifications", headers=notif_disp_hdrs)
     assert notifs.status_code == 200
     assert notifs.json()["count"] >= 1
     nid = notifs.json()["notifications"][0]["id"]
-    mark = client.post(f"/api/v1/notifications/{nid}/read", headers=disp_hdrs)
+    mark = client.post(f"/api/v1/notifications/{nid}/read", headers=notif_disp_hdrs)
     assert mark.status_code == 200
     assert mark.json()["notification"]["is_read"] is True
 

@@ -120,7 +120,7 @@ CREATE TABLE IF NOT EXISTS crew_telemetry (
 
 CREATE TABLE IF NOT EXISTS field_reports (
     id TEXT PRIMARY KEY,
-    client_report_id TEXT UNIQUE,
+    client_report_id TEXT,
     region_id TEXT NOT NULL,
     reporter_id TEXT NOT NULL,
     reporter_callsign TEXT NOT NULL,
@@ -149,6 +149,12 @@ CREATE TABLE IF NOT EXISTS field_reports (
     created_at TEXT NOT NULL,
     updated_at TEXT
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_field_reports_reporter_client_id
+    ON field_reports(reporter_id, client_report_id)
+    WHERE reporter_id IS NOT NULL
+      AND reporter_id NOT IN ('', 'guest-anon', 'citizen_public', 'anonymous')
+      AND client_report_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ml_feedback_samples (
     id TEXT PRIMARY KEY,

@@ -14,6 +14,7 @@ from raksh_path.core.flood_model import flood_model
 from raksh_path.core.road_graph import haversine_distance_m
 from raksh_path.db.database import (
     save_field_report,
+    delete_field_report,
     get_field_reports,
     get_field_report_by_id,
     update_field_report_verification,
@@ -158,13 +159,24 @@ def submit_field_report(
 
     saved = save_field_report(report)
     saved["verification_checks"] = checks
+    is_new_report = saved.get("id") == report["id"]
+    needs_workflow_init = is_new_report or not saved.get("assigned_to_user_id")
 
-    # Initialize interconnected 13-role workflow ONLY for newly created reports
-    # (never overwrite assignee on idempotent replay). Never swallow failure.
-    if saved.get("id") == report["id"]:
+    # Initialize interconnected 13-role workflow atomically with report creation.
+    # On failure for a new report, roll back the inserted row so no orphan remains.
+    # On replay of an existing unassigned row, repair workflow assignment without duplicating.
+    if needs_workflow_init:
         from raksh_path.core.workflow_engine import initialize_report_workflow
-        wf_meta = initialize_report_workflow(saved, track=report_type if report_type in ("fleet", "bus") else "standard")
-        saved.update(wf_meta)
+        try:
+            wf_meta = initialize_report_workflow(
+                saved,
+                track=report_type if report_type in ("fleet", "bus") else "standard",
+            )
+            saved.update(wf_meta)
+        except Exception:
+            if is_new_report:
+                delete_field_report(saved["id"])
+            raise
 
     linked_incident = None
     if create_linked_incident and lat is not None and lon is not None:

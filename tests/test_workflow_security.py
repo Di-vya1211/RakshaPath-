@@ -646,3 +646,113 @@ def test_corridor_geojson_features_have_ids():
     assert len(features) == 45
     assert all(f.get("id") and f["id"] == f["properties"]["segment_id"] for f in features)
 
+
+def test_field_report_retry_atomic_rollback_and_repair_unassigned():
+    from raksh_path.db.database import save_field_report, get_field_reports, get_field_report_by_id
+    citizen = _make_user("cit-retry", "citizen", "prayagraj")
+    _make_user("crew-retry", "field_crew", "prayagraj")
+    cid = f"RETRY-503-{uuid.uuid4().hex[:8]}"
+
+    # 1. Failed workflow init returns 503 and leaves NO orphaned report row
+    before_ids = {r["id"] for r in get_field_reports(limit=500)}
+    with patch("raksh_path.core.workflow_engine.initialize_report_workflow", side_effect=RuntimeError("no crew")):
+        r_fail = client.post(
+            "/reports",
+            headers=citizen["headers"],
+            json={
+                "region_id": "prayagraj",
+                "lat": 25.4358,
+                "lon": 81.8463,
+                "hazard_type": "waterlogging",
+                "client_report_id": cid,
+                "description": "TEST 503 rollback",
+            },
+        )
+    assert r_fail.status_code == 503, r_fail.text
+    after_ids = {r["id"] for r in get_field_reports(limit=500)}
+    assert after_ids == before_ids
+
+    # 2. Repair existing unassigned row on same-reporter replay (no duplicate)
+    orphan_id = f"FREP-ORPH-{uuid.uuid4().hex[:4].upper()}"
+    save_field_report({
+        "id": orphan_id,
+        "client_report_id": cid,
+        "region_id": "prayagraj",
+        "reporter_id": citizen["user_id"],
+        "reporter_callsign": citizen["user_id"],
+        "reporter_role": "citizen",
+        "report_type": "citizen_observation",
+        "hazard_type": "waterlogging",
+        "lat": 25.4358,
+        "lon": 81.8463,
+        "vehicle_accessibility": "high_clearance_only",
+        "severity": 3,
+        "description": "TEST unassigned legacy row",
+        "verification_status": "pending",
+        "data_origin": "test",
+    })
+    assert get_field_report_by_id(orphan_id)["assigned_to_user_id"] is None
+
+    r_replay = client.post(
+        "/reports",
+        headers=citizen["headers"],
+        json={
+            "region_id": "prayagraj",
+            "lat": 25.4358,
+            "lon": 81.8463,
+            "hazard_type": "waterlogging",
+            "client_report_id": cid,
+            "description": "TEST retry after 503",
+        },
+    )
+    assert r_replay.status_code == 200, r_replay.text
+    assert r_replay.json()["id"] == orphan_id
+    repaired = get_field_report_by_id(orphan_id)
+    assert repaired["assigned_to_user_id"] is not None
+
+
+def test_field_report_client_report_id_per_reporter_and_anonymous():
+    cit_a = _make_user("cit-ded-a", "citizen", "prayagraj")
+    cit_b = _make_user("cit-ded-b", "citizen", "prayagraj")
+    _make_user("crew-ded", "field_crew", "prayagraj")
+    shared_cid = f"SHARED-REP-{uuid.uuid4().hex[:8]}"
+
+    ra = client.post(
+        "/reports",
+        headers=cit_a["headers"],
+        json={"region_id": "prayagraj", "lat": 25.4358, "lon": 81.8463, "client_report_id": shared_cid, "description": "A"},
+    )
+    assert ra.status_code == 200, ra.text
+    id_a = ra.json()["id"]
+
+    # Same authenticated reporter -> same report ID
+    ra_retry = client.post(
+        "/reports",
+        headers=cit_a["headers"],
+        json={"region_id": "prayagraj", "lat": 25.4358, "lon": 81.8463, "client_report_id": shared_cid, "description": "A retry"},
+    )
+    assert ra_retry.status_code == 200, ra_retry.text
+    assert ra_retry.json()["id"] == id_a
+
+    # Different authenticated reporter -> NEW report ID (never receives User A's report)
+    rb = client.post(
+        "/reports",
+        headers=cit_b["headers"],
+        json={"region_id": "prayagraj", "lat": 25.4358, "lon": 81.8463, "client_report_id": shared_cid, "description": "B"},
+    )
+    assert rb.status_code == 200, rb.text
+    assert rb.json()["id"] != id_a
+
+    # Anonymous callers reusing the same client_report_id -> each gets a NEW report ID
+    anon1 = client.post(
+        "/reports",
+        json={"region_id": "prayagraj", "lat": 25.4358, "lon": 81.8463, "client_report_id": shared_cid, "description": "Anon1"},
+    )
+    anon2 = client.post(
+        "/reports",
+        json={"region_id": "prayagraj", "lat": 25.4358, "lon": 81.8463, "client_report_id": shared_cid, "description": "Anon2"},
+    )
+    assert anon1.status_code == 200 and anon2.status_code == 200
+    assert anon1.json()["id"] not in (id_a, rb.json()["id"])
+    assert anon2.json()["id"] not in (id_a, rb.json()["id"], anon1.json()["id"])
+

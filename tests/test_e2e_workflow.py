@@ -37,6 +37,18 @@ def _recv_until(ws, target_types, max_reads=12):
 
 
 def test_complete_crew_to_officer_hungarian_to_crew_e2e_workflow():
+    from raksh_path.core.security import hash_password, save_user_record
+    for uid, role in [("crew-e2e-01", "field_crew"), ("disp-e2e-01", "dispatcher")]:
+        save_user_record({
+            "user_id": uid,
+            "display_name": f"TEST E2E {role}",
+            "roles": [role],
+            "jurisdiction_id": "prayagraj",
+            "status": "active",
+            "is_demo": True,
+            "id_verification_status": "verified",
+            "password_hash": hash_password("TestPass123!"),
+        })
     crew_tok = _login("crew-e2e-01", "field_crew", unit_id="AMB-01")
     disp_tok = _login("disp-e2e-01", "dispatcher")
 
