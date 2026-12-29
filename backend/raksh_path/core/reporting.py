@@ -94,7 +94,7 @@ def _find_nearest_edge(lat: float, lon: float) -> Optional[Tuple[str, str, int, 
 
 
 def submit_field_report(
-    region_id: str,
+    region_id: Optional[str],
     reporter_id: str,
     reporter_callsign: str,
     reporter_role: str,
@@ -123,9 +123,29 @@ def submit_field_report(
     if vehicle_accessibility not in VALID_ACCESSIBILITY:
         vehicle_accessibility = "impassable"
 
-    # Map NH107 pilot corridor reports to 'rudraprayag' server-side; reject out-of-corridor claims.
-    from raksh_path.core.pilot_region import resolve_report_region
-    region_id = resolve_report_region(region_id, lat, lon)
+    # For authenticated idempotent retries, reuse the saved report's region_id (never default it).
+    from raksh_path.db.database import get_db_connection, _ANONYMOUS_REPORTER_IDS
+    existing_region: Optional[str] = None
+    if client_report_id and reporter_id and str(reporter_id).strip() not in _ANONYMOUS_REPORTER_IDS:
+        _conn = get_db_connection()
+        try:
+            _cur = _conn.cursor()
+            _cur.execute(
+                "SELECT region_id FROM field_reports WHERE client_report_id = ? AND reporter_id = ?",
+                (client_report_id, str(reporter_id).strip()),
+            )
+            _row = _cur.fetchone()
+            if _row:
+                existing_region = dict(_row).get("region_id")
+        finally:
+            _conn.close()
+
+    if existing_region:
+        region_id = existing_region
+    else:
+        # Resolve region strictly from GPS (NH107 geometry first, then unambiguous bbox).
+        from raksh_path.core.pilot_region import resolve_report_region
+        region_id = resolve_report_region(region_id, lat, lon)
 
     created_ts = reported_at or datetime.now(timezone.utc).isoformat()
     checks = evaluate_report_checks(

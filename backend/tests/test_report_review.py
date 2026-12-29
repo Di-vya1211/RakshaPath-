@@ -72,9 +72,11 @@ class ReviewTests(unittest.TestCase):
 
     def test_submission_with_stubbed_services(self):
         modules = {f"raksh_path.{k}": MagicMock() for k in
-                   ["core.routing", "core.flood_model", "core.road_graph", "core.workflow_engine", "db.database",
-                    "realtime.ws_manager", "regions"]}
+                   ["core.routing", "core.flood_model", "core.road_graph", "core.workflow_engine", "core.pilot_region",
+                    "db.database", "realtime.ws_manager", "regions"]}
         modules["raksh_path.core.workflow_engine"].initialize_report_workflow.return_value = {"workflow_stage": "Reported"}
+        modules["raksh_path.core.pilot_region"].resolve_report_region.return_value = "agra"
+        modules["raksh_path.db.database"]._ANONYMOUS_REPORTER_IDS = {"", "guest-anon", "citizen_public", "anonymous"}
         db = modules["raksh_path.db.database"]
         db.save_field_report.side_effect = lambda report: report
         modules["raksh_path.regions"].region_manager.get_region.return_value = {}

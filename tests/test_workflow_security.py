@@ -888,14 +888,23 @@ def test_nh107_rudraprayag_region_mapping_and_access():
     rep_id = rep["id"]
     assert rep["region_id"] == "rudraprayag"
 
-    # Also maps when region_id defaulted to prayagraj but coordinates are inside NH107
+    # Also maps when region_id is omitted and coordinates are inside NH107
     on_def = client.post(
         "/reports",
         headers=cit["headers"],
-        json={"lat": 30.52783, "lon": 79.08275, "hazard_type": "landslide", "description": "TEST NH107 default region"},
+        json={"lat": 30.52783, "lon": 79.08275, "hazard_type": "landslide", "description": "TEST NH107 omitted region"},
     )
     assert on_def.status_code == 200, on_def.text
     assert on_def.json()["report"]["region_id"] == "rudraprayag"
+
+    # Explicit mismatched region_id ('prayagraj') for NH107 GPS MUST return 422
+    mismatch = client.post(
+        "/reports",
+        headers=cit["headers"],
+        json={"region_id": "prayagraj", "lat": 30.52783, "lon": 79.08275, "hazard_type": "landslide", "description": "TEST mismatch"},
+    )
+    assert mismatch.status_code == 422, mismatch.text
+    assert "not submitted" in mismatch.text.lower() and "112" in mismatch.text
 
     # 4. Access checks: rudraprayag staff CAN access; prayagraj & NULL staff CANNOT
     assert client.get(f"/api/v1/workflow/reports/{rep_id}/timeline", headers=disp_rp["headers"]).status_code == 200
@@ -968,4 +977,89 @@ def test_regions_yaml_has_no_duplicate_keys():
     assert "agra" in data["regions"]
     assert "rudraprayag" in data["regions"]
     assert len(data["regions"]) == 12
+
+
+def test_gps_region_resolution_inside_outside_overlap_missing(monkeypatch):
+    from raksh_path.core.pilot_region import resolve_report_region
+    from raksh_path.regions import region_manager
+
+    # Missing GPS on both endpoints -> 422 with clear "not submitted" + "112" message
+    r_no_gps = client.post("/reports", json={"hazard_type": "waterlogging", "description": "no gps"})
+    assert r_no_gps.status_code == 422
+    assert "not submitted" in r_no_gps.text.lower() and "112" in r_no_gps.text
+
+    rf_no_gps = client.post(
+        "/reports/field",
+        data={"report_type": "citizen_observation", "hazard_type": "waterlogging"},
+    )
+    assert rf_no_gps.status_code == 422
+    assert "not submitted" in rf_no_gps.text.lower() and "112" in rf_no_gps.text
+
+    # Just outside the 250 m NH107 corridor (~400 m west of 30.52783, 79.08275), no region_id -> 422
+    r_near_out = client.post(
+        "/reports",
+        json={"lat": 30.52783, "lon": 79.07850, "hazard_type": "landslide", "description": "just outside corridor"},
+    )
+    assert r_near_out.status_code == 422, r_near_out.text
+    assert "not submitted" in r_near_out.text.lower() and "112" in r_near_out.text
+
+    # Inside single configured bbox ('prayagraj') with no region_id -> resolved to 'prayagraj'
+    cit = _make_user("gps-cit", "citizen", "prayagraj")
+    _make_user("gps-crew", "field_crew", "prayagraj")
+    r_single = client.post(
+        "/reports",
+        headers=cit["headers"],
+        json={"lat": 25.4358, "lon": 81.8463, "hazard_type": "waterlogging", "description": "single bbox"},
+    )
+    assert r_single.status_code == 200, r_single.text
+    assert r_single.json()["report"]["region_id"] == "prayagraj"
+
+    # Sent region_id ('lucknow') disagreeing with Prayagraj GPS -> 422
+    r_mismatch = client.post(
+        "/reports",
+        headers=cit["headers"],
+        json={"region_id": "lucknow", "lat": 25.4358, "lon": 81.8463, "hazard_type": "waterlogging"},
+    )
+    assert r_mismatch.status_code == 422
+    assert "not submitted" in r_mismatch.text.lower() and "112" in r_mismatch.text
+
+    # Overlapping region bboxes with omitted region_id -> 422 (ambiguous)
+    fake_regions = {
+        "zone_a": {"bbox": {"min_lat": 20.0, "max_lat": 21.0, "min_lon": 75.0, "max_lon": 76.0}},
+        "zone_b": {"bbox": {"min_lat": 20.0, "max_lat": 21.0, "min_lon": 75.0, "max_lon": 76.0}},
+    }
+    with monkeypatch.context() as mp:
+        mp.setattr(region_manager, "regions", fake_regions)
+        with pytest.raises(ValueError) as exc_info:
+            resolve_report_region(None, 20.5, 75.5)
+        msg = str(exc_info.value).lower()
+        assert "overlapping" in msg and "not submitted" in msg and "112" in msg
+
+    # Authenticated retry with omitted lat/lon & region_id uses the saved report's region
+    cid = f"RETRY-REG-{uuid.uuid4().hex[:8]}"
+    first = client.post(
+        "/reports/field",
+        headers=cit["headers"],
+        data={
+            "report_type": "citizen_observation",
+            "hazard_type": "waterlogging",
+            "lat": "25.4358",
+            "lon": "81.8463",
+            "client_report_id": cid,
+        },
+    )
+    assert first.status_code == 200, first.text
+    first_id = first.json()["report"]["id"]
+    retry = client.post(
+        "/reports/field",
+        headers=cit["headers"],
+        data={
+            "report_type": "citizen_observation",
+            "hazard_type": "waterlogging",
+            "client_report_id": cid,
+        },
+    )
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["report"]["id"] == first_id
+    assert retry.json()["report"]["region_id"] == "prayagraj"
 

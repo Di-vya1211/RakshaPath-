@@ -2226,7 +2226,7 @@ def override_dispatch(
 @app.post("/reports/field")
 async def create_field_report(
     request: Request,
-    region_id: str = Form("prayagraj"),
+    region_id: Optional[str] = Form(None),
     reporter_callsign: str = Form("CREW-01"),
     report_type: str = Form("road_hazard"),
     hazard_type: str = Form("flooded_road"),
@@ -2250,10 +2250,21 @@ async def create_field_report(
     if user and report_type != "citizen_observation" and user.get("role") not in ("field_crew", "dispatcher", "commander", "admin"):
         raise HTTPException(status_code=403, detail="Only field crews or command staff can submit crew reports")
 
-    # Allow idempotent replay by client_report_id even if lat/lon were omitted on retry
-    existing = bool(client_report_id and any(r.get("client_report_id") == client_report_id for r in list_reports()))
-    if not existing and (lat is None or lon is None) and (not u_node or not v_node):
-        raise HTTPException(status_code=422, detail="Report location (lat, lon) is required")
+    # Allow idempotent replay by (client_report_id, reporter_id) for the SAME authenticated reporter
+    # even if lat/lon were omitted on retry. Never default region_id.
+    existing = bool(
+        user
+        and client_report_id
+        and any(
+            r.get("client_report_id") == client_report_id and r.get("reporter_id") == user.get("sub")
+            for r in list_reports(limit=500)
+        )
+    )
+    if not existing and (lat is None or lon is None):
+        raise HTTPException(
+            status_code=422,
+            detail="GPS coordinates (lat, lon) are required. The report was not submitted. If you are in danger, call 112 now.",
+        )
 
     photo_path = await validate_and_save_upload(photo, kind="photo") if photo else None
     voice_path = await validate_and_save_upload(voice_note, kind="audio") if voice_note else None
@@ -2488,11 +2499,14 @@ def create_traveller_report(
 ):
     """V1 Traveller report submission: returns ID + pending status; masks exact GPS in public feeds."""
     enforce_rate_limit(request, scope="v1_report", limit=30)
-    region_id = payload.get("region_id") or "prayagraj"
+    region_id = payload.get("region_id") or None
     lat = payload.get("lat")
     lon = payload.get("lon")
     if lat is None or lon is None:
-        raise HTTPException(status_code=400, detail="lat and lon are required")
+        raise HTTPException(
+            status_code=422,
+            detail="GPS coordinates (lat, lon) are required. The report was not submitted. If you are in danger, call 112 now.",
+        )
     try:
         res = submit_field_report(
             reporter_id=user["sub"] if user else "guest-anon",
