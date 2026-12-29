@@ -592,6 +592,41 @@ def init_db() -> None:
         WHERE user_id IS NOT NULL AND client_event_id IS NOT NULL
     """)
 
+    # 21. NH107 Road Status Events (append-only ledger) & Current Pointer (edge_id kept separate)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS road_segment_status_events (
+            event_id TEXT PRIMARY KEY,
+            segment_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            evidence_source TEXT NOT NULL,
+            note TEXT,
+            verifier_id TEXT NOT NULL,
+            verifier_role TEXT NOT NULL,
+            verified_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            dataset_sha256 TEXT NOT NULL,
+            report_id TEXT,
+            resolved_at TEXT,
+            created_at TEXT NOT NULL
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS road_segment_status_current (
+            segment_id TEXT PRIMARY KEY,
+            event_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'UNKNOWN',
+            evidence_source TEXT NOT NULL,
+            note TEXT,
+            verifier_id TEXT NOT NULL,
+            verifier_role TEXT NOT NULL,
+            verified_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            dataset_sha256 TEXT NOT NULL,
+            report_id TEXT,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
     conn.commit()
     conn.close()
     _SCHEMA_INITIALIZED = True
@@ -2045,3 +2080,91 @@ def list_mountain_checkins(
     rows = [dict(r) for r in cursor.fetchall()]
     conn.close()
     return rows
+
+
+# ----------------- NH107 ROAD STATUS LEDGER (pilot_status.py) -----------------
+
+def record_road_status_event(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Appends a new road_segment_status_events row and updates road_segment_status_current.
+    Does NOT resolve conflicting existing records silently (complete snapshot preserved).
+    """
+    now = _utc_now()
+    event_id = entry.get("event_id") or f"RSE-{uuid.uuid4().hex[:10].upper()}"
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO road_segment_status_events (
+                event_id, segment_id, status, evidence_source, note,
+                verifier_id, verifier_role, verified_at, expires_at,
+                dataset_sha256, report_id, resolved_at, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            event_id, entry["segment_id"], entry["status"], entry["evidence_source"],
+            entry.get("note"), entry["verifier_id"], entry["verifier_role"],
+            entry["verified_at"], entry["expires_at"], entry["dataset_sha256"],
+            entry.get("report_id"), entry.get("resolved_at"), now,
+        ))
+        cursor.execute("""
+            INSERT INTO road_segment_status_current (
+                segment_id, event_id, status, evidence_source, note,
+                verifier_id, verifier_role, verified_at, expires_at,
+                dataset_sha256, report_id, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (segment_id) DO UPDATE SET
+                event_id = excluded.event_id,
+                status = excluded.status,
+                evidence_source = excluded.evidence_source,
+                note = excluded.note,
+                verifier_id = excluded.verifier_id,
+                verifier_role = excluded.verifier_role,
+                verified_at = excluded.verified_at,
+                expires_at = excluded.expires_at,
+                dataset_sha256 = excluded.dataset_sha256,
+                report_id = excluded.report_id,
+                updated_at = excluded.updated_at
+        """, (
+            entry["segment_id"], event_id, entry["status"], entry["evidence_source"],
+            entry.get("note"), entry["verifier_id"], entry["verifier_role"],
+            entry["verified_at"], entry["expires_at"], entry["dataset_sha256"],
+            entry.get("report_id"), now,
+        ))
+        conn.commit()
+        return {**entry, "event_id": event_id, "created_at": now}
+    finally:
+        conn.close()
+
+
+def get_unresolved_road_status_events(segment_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Returns unresolved road status decision rows (including expired ones for strict assess)."""
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        if segment_id:
+            cursor.execute(
+                "SELECT * FROM road_segment_status_events WHERE segment_id = ? AND resolved_at IS NULL ORDER BY created_at DESC",
+                (segment_id,),
+            )
+        else:
+            cursor.execute(
+                "SELECT * FROM road_segment_status_events WHERE resolved_at IS NULL ORDER BY created_at DESC"
+            )
+        return [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
+
+
+def get_road_status_history(segment_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM road_segment_status_events WHERE segment_id = ? ORDER BY created_at DESC LIMIT ?",
+            (segment_id, limit),
+        )
+        return [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
