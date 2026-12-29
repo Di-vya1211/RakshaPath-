@@ -733,10 +733,148 @@ def get_mountain_trails():
     return {"corridors": MOUNTAIN_CORRIDORS, "trails": ESTABLISHED_TREKKING_TRAILS}
 
 
+_MOUNTAIN_RESPONDER_ROLES = {
+    "field_crew", "dispatcher", "commander", "district_officer", "admin", "gov_admin",
+}
+
+
+def _notify_command_roles(
+    event_type: str,
+    title: str,
+    message: str,
+    region_id: Optional[str],
+    target_type: str,
+    target_id: str,
+    roles: tuple = ("dispatcher", "commander"),
+) -> List[Dict[str, Any]]:
+    """Persist immediate notifications for active command roles (no auto-dispatch)."""
+    from raksh_path.db.database import get_all_users, create_notification
+    from raksh_path.core.security import normalize_role
+
+    target_role_set = {normalize_role(r) for r in roles}
+    created: List[Dict[str, Any]] = []
+    for u in get_all_users():
+        if u.get("status") != "active":
+            continue
+        user_roles = {normalize_role(r) for r in (u.get("roles") or [])}
+        if not (user_roles & target_role_set):
+            continue
+        u_region = u.get("jurisdiction_id")
+        if region_id and u_region and u_region != region_id:
+            continue
+        notif = create_notification(
+            title=title,
+            message=message,
+            event_type=event_type,
+            recipient_user_id=u["user_id"],
+            recipient_role=None,
+            region_id=region_id,
+            target_type=target_type,
+            target_id=target_id,
+        )
+        ws_manager.broadcast_sync(
+            event_type="notification.created",
+            payload=notif,
+            region_id=region_id,
+            recipient_user_id=u["user_id"],
+            recipient_role=None,
+        )
+        created.append(notif)
+    return created
+
+
 @app.post("/api/v1/mountain/checkin")
-def post_mountain_checkin(payload: Dict[str, Any]):
+def post_mountain_checkin(
+    payload: Dict[str, Any],
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+):
     from raksh_path.core.domain_modules import record_trek_checkin
-    return {"success": True, "checkin": record_trek_checkin(payload)}
+
+    uid = user["sub"] if user else None
+    urole = user["role"] if user else "citizen"
+    try:
+        rec = record_trek_checkin(payload, user_id=uid, user_role=urole)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    need_help = rec.get("safety_status") == "NEED_HELP"
+    resp: Dict[str, Any] = {
+        "success": True,
+        "checkin": rec,
+        "duplicate": bool(rec.get("duplicate", False)),
+        "auto_dispatch": False,
+        "real_dispatch": False,
+    }
+    if need_help:
+        resp["is_demo"] = True
+        resp["message"] = "DEMO ONLY: no emergency services have been contacted. If you are in danger, call 112 now."
+        if not rec.get("duplicate"):
+            _notify_command_roles(
+                event_type="mountain.need_help",
+                title=f"NEED_HELP check-in: {rec['id']}",
+                message=f"Traveller check-in flagged NEED_HELP (trail={rec.get('trail_id') or 'unspecified'}). No auto-dispatch. {rec.get('note') or ''}".strip(),
+                region_id=rec.get("region_id"),
+                target_type="mountain_checkin",
+                target_id=rec["id"],
+                roles=("dispatcher", "commander", "district_officer"),
+            )
+            ws_manager.broadcast_sync(
+                event_type="mountain.need_help",
+                payload={
+                    "checkin_id": rec["id"],
+                    "trail_id": rec.get("trail_id"),
+                    "region_id": rec.get("region_id"),
+                    "safety_status": "NEED_HELP",
+                    "note": rec.get("note"),
+                    "lat": rec.get("lat"),
+                    "lon": rec.get("lon"),
+                    "recorded_at": rec.get("recorded_at"),
+                    "auto_dispatch": False,
+                    "is_demo": True,
+                    "real_dispatch": False,
+                },
+                region_id=rec.get("region_id"),
+            )
+    return resp
+
+
+@app.get("/api/v1/mountain/checkins")
+def get_mountain_checkins(
+    safety_status: Optional[str] = Query(None),
+    trail_id: Optional[str] = Query(None),
+    region_id: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    from raksh_path.core.domain_modules import list_trek_checkins, VALID_SAFETY_STATUSES
+
+    if safety_status and safety_status.upper() not in VALID_SAFETY_STATUSES:
+        raise HTTPException(status_code=422, detail=f"Invalid safety_status. Must be one of {VALID_SAFETY_STATUSES}.")
+
+    role = user.get("role")
+    if role in _MOUNTAIN_RESPONDER_ROLES:
+        eff_region = region_id
+        user_region = user.get("jurisdiction_id")
+        if role not in ("admin", "gov_admin") and user_region:
+            if region_id and region_id != user_region:
+                return {"success": True, "count": 0, "checkins": []}
+            eff_region = user_region
+        rows = list_trek_checkins(
+            safety_status=safety_status,
+            trail_id=trail_id,
+            region_id=eff_region,
+            limit=limit,
+        )
+    else:
+        # Citizens/drivers see strictly their own check-ins
+        rows = list_trek_checkins(
+            user_id=user["sub"],
+            safety_status=safety_status,
+            trail_id=trail_id,
+            region_id=region_id,
+            limit=limit,
+        )
+    return {"success": True, "count": len(rows), "checkins": rows}
 
 
 @app.get("/api/v1/coastal/evacuation")
@@ -1909,6 +2047,17 @@ def civilian_sos_report(req: CivilianSOSRequest, request: Request):
     is_demo_sos = bool(sos_res.get("is_demo", True))
     real_dispatch = bool(sos_res.get("real_dispatch", False))
 
+    # Notify Dispatcher and Commander immediately (NO automatic dispatch)
+    _notify_command_roles(
+        event_type="sos.created",
+        title=f"SOS alert: {inc_id}",
+        message=f"{sos_message} Hazard: {req.hazard_type}. No auto-dispatch.",
+        region_id=req.region_id,
+        target_type="sos",
+        target_id=inc_id,
+        roles=("dispatcher", "commander"),
+    )
+
     ws_manager.broadcast_sync(
         event_type="citizen.report",
         payload={
@@ -1917,6 +2066,7 @@ def civilian_sos_report(req: CivilianSOSRequest, request: Request):
             "message": sos_message,
             "is_demo": is_demo_sos,
             "real_dispatch": real_dispatch,
+            "auto_dispatch": False,
         },
         region_id=req.region_id,
     )
@@ -1929,6 +2079,7 @@ def civilian_sos_report(req: CivilianSOSRequest, request: Request):
         "message": sos_message,
         "is_demo": is_demo_sos,
         "real_dispatch": real_dispatch,
+        "auto_dispatch": False,
     }
 
 

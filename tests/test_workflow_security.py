@@ -161,6 +161,7 @@ def test_full_workflow_security_allowed_and_denied_every_stage():
     disp_pray = _make_user("disp-pry", "dispatcher", "prayagraj")
     disp_patna = _make_user("disp-pat", "dispatcher", "patna")
     cmd_pray = _make_user("cmd-pry", "commander", "prayagraj")
+    dist_pray = _make_user("dst-fin", "district_officer", "prayagraj")
     admin_u = _make_user("adm-fin", "admin", "prayagraj")
 
     report_id = _submit_citizen_report(cit_owner, "prayagraj")
@@ -328,7 +329,7 @@ def test_full_workflow_security_allowed_and_denied_every_stage():
     )
     assert r_ev.status_code == 200, r_ev.text
 
-    # Final Authority (admin) only — dispatcher/commander denied
+    # Final Authority (district_officer) only — dispatcher/commander/admin denied
     assert client.post(
         f"/api/v1/workflow/reports/{report_id}/transition",
         headers=disp_pray["headers"],
@@ -339,10 +340,15 @@ def test_full_workflow_security_allowed_and_denied_every_stage():
         headers=cmd_pray["headers"],
         json={"next_stage": "Resolved", "note": "wrong role"},
     ).status_code == 403
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=admin_u["headers"],
+        json={"next_stage": "Resolved", "note": "wrong role when district_officer is Final Authority"},
+    ).status_code == 403
 
     r_res = client.post(
         f"/api/v1/workflow/reports/{report_id}/transition",
-        headers=admin_u["headers"],
+        headers=dist_pray["headers"],
         json={"next_stage": "Resolved", "note": "Final verification passed"},
     )
     assert r_res.status_code == 200, r_res.text
@@ -362,14 +368,14 @@ def test_full_workflow_security_allowed_and_denied_every_stage():
 
 
 def test_final_authority_role_is_configurable(monkeypatch):
+    assert get_final_authority_role() == "district_officer"
+    assert "Resolved" in get_allowed_decisions("Work completed", "district_officer", "standard")
+    assert get_allowed_decisions("Work completed", "admin", "standard") == []
+
+    monkeypatch.setenv("FINAL_AUTHORITY_ROLE", "admin")
     assert get_final_authority_role() == "admin"
     assert "Resolved" in get_allowed_decisions("Work completed", "admin", "standard")
-    assert get_allowed_decisions("Work completed", "gov_admin", "standard") == []
-
-    monkeypatch.setenv("FINAL_AUTHORITY_ROLE", "gov_admin")
-    assert get_final_authority_role() == "gov_admin"
-    assert "Resolved" in get_allowed_decisions("Work completed", "gov_admin", "standard")
-    assert get_allowed_decisions("Work completed", "admin", "standard") == []
+    assert get_allowed_decisions("Work completed", "district_officer", "standard") == []
 
 
 def test_websocket_recipient_filtering():
@@ -443,3 +449,145 @@ def test_websocket_recipient_filtering():
         assert "road.closed" in _types(ws_anon)
 
     asyncio.run(_run())
+
+
+def test_mountain_checkin_dedup_access_and_need_help_notifications():
+    cit_a = _make_user("mtn-cit-a", "citizen", "dehradun")
+    cit_b = _make_user("mtn-cit-b", "citizen", "dehradun")
+    disp = _make_user("mtn-disp", "dispatcher", "dehradun")
+    cmd = _make_user("mtn-cmd", "commander", "dehradun")
+    disp_other_region = _make_user("mtn-disp-pat", "dispatcher", "patna")
+
+    # Unauthenticated list denied
+    assert client.get("/api/v1/mountain/checkins").status_code == 401
+
+    # Invalid safety_status rejected
+    bad = client.post(
+        "/api/v1/mountain/checkin",
+        headers=cit_a["headers"],
+        json={"safety_status": "MAYBE", "trail_id": "TRK-UK-VOF"},
+    )
+    assert bad.status_code == 422, bad.text
+
+    # SAFE check-in saved with client_event_id, note, recorded_at
+    ceid_safe = f"EVT-SAFE-{uuid.uuid4().hex[:8]}"
+    r1 = client.post(
+        "/api/v1/mountain/checkin",
+        headers=cit_a["headers"],
+        json={
+            "trail_id": "TRK-UK-VOF",
+            "region_id": "dehradun",
+            "safety_status": "SAFE",
+            "note": "Reached Ghangaria safely",
+            "recorded_at": "2026-12-29T10:00:00Z",
+            "client_event_id": ceid_safe,
+            "lat": 30.70,
+            "lon": 79.59,
+        },
+    )
+    assert r1.status_code == 200, r1.text
+    c1 = r1.json()["checkin"]
+    assert c1["safety_status"] == "SAFE"
+    assert c1["note"] == "Reached Ghangaria safely"
+    assert c1["client_event_id"] == ceid_safe
+    assert c1["recorded_at"].startswith("2026-12-29T10:00:00")
+    assert r1.json()["duplicate"] is False
+    assert r1.json()["auto_dispatch"] is False
+
+    # Duplicate client_event_id returns same record without duplicating
+    r1_dup = client.post(
+        "/api/v1/mountain/checkin",
+        headers=cit_a["headers"],
+        json={
+            "trail_id": "TRK-UK-VOF",
+            "region_id": "dehradun",
+            "safety_status": "SAFE",
+            "note": "Retry after offline",
+            "client_event_id": ceid_safe,
+        },
+    )
+    assert r1_dup.status_code == 200, r1_dup.text
+    assert r1_dup.json()["duplicate"] is True
+    assert r1_dup.json()["checkin"]["id"] == c1["id"]
+
+    # NEED_HELP immediately visible to Dispatcher & Commander (NO auto-dispatch)
+    ceid_help = f"EVT-HELP-{uuid.uuid4().hex[:8]}"
+    rh = client.post(
+        "/api/v1/mountain/checkin",
+        headers=cit_a["headers"],
+        json={
+            "trail_id": "TRK-UK-VOF",
+            "region_id": "dehradun",
+            "safety_status": "NEED_HELP",
+            "note": "TEST ankle injury near Pulna",
+            "recorded_at": "2026-12-29T10:30:00Z",
+            "client_event_id": ceid_help,
+        },
+    )
+    assert rh.status_code == 200, rh.text
+    help_id = rh.json()["checkin"]["id"]
+    assert rh.json()["auto_dispatch"] is False
+    assert rh.json()["real_dispatch"] is False
+    assert rh.json()["is_demo"] is True
+
+    # Citizen A sees only own check-ins; Citizen B sees none of Citizen A's
+    list_a = client.get("/api/v1/mountain/checkins", headers=cit_a["headers"]).json()["checkins"]
+    list_b = client.get("/api/v1/mountain/checkins", headers=cit_b["headers"]).json()["checkins"]
+    assert any(x["id"] == c1["id"] for x in list_a)
+    assert any(x["id"] == help_id for x in list_a)
+    assert all(x["id"] not in (c1["id"], help_id) for x in list_b)
+
+    # Authorised responder in same region sees them; wrong region does not
+    list_disp = client.get("/api/v1/mountain/checkins?safety_status=NEED_HELP", headers=disp["headers"]).json()["checkins"]
+    assert any(x["id"] == help_id for x in list_disp)
+    list_pat = client.get("/api/v1/mountain/checkins?region_id=dehradun", headers=disp_other_region["headers"]).json()["checkins"]
+    assert list_pat == []
+
+    # Dispatcher and Commander immediately received NEED_HELP notifications; Citizen B did not
+    disp_notifs = client.get("/api/v1/notifications", headers=disp["headers"]).json()["notifications"]
+    cmd_notifs = client.get("/api/v1/notifications", headers=cmd["headers"]).json()["notifications"]
+    cit_b_notifs = client.get("/api/v1/notifications", headers=cit_b["headers"]).json()["notifications"]
+    assert any(n.get("target_id") == help_id and n.get("event_type") == "mountain.need_help" for n in disp_notifs)
+    assert any(n.get("target_id") == help_id and n.get("event_type") == "mountain.need_help" for n in cmd_notifs)
+    assert all(n.get("target_id") != help_id for n in cit_b_notifs)
+
+
+def test_sos_notifies_dispatcher_and_commander_without_auto_dispatch():
+    disp = _make_user("sos-disp", "dispatcher", "dehradun")
+    cmd = _make_user("sos-cmd", "commander", "dehradun")
+    cit_other = _make_user("sos-cit-oth", "citizen", "dehradun")
+
+    r = client.post(
+        "/civilian/sos",
+        json={
+            "region_id": "dehradun",
+            "lat": 30.3240,
+            "lon": 78.0410,
+            "hazard_type": "landslide",
+            "description": "TEST SOS visibility check",
+            "user_confirmed": True,
+        },
+    )
+    assert r.status_code == 200, r.text
+    data = r.json()
+    sos_id = data["sos_id"]
+    assert data["auto_dispatch"] is False
+    assert data["real_dispatch"] is False
+    assert data["is_demo"] is True
+
+    disp_notifs = client.get("/api/v1/notifications", headers=disp["headers"]).json()["notifications"]
+    cmd_notifs = client.get("/api/v1/notifications", headers=cmd["headers"]).json()["notifications"]
+    cit_notifs = client.get("/api/v1/notifications", headers=cit_other["headers"]).json()["notifications"]
+    assert any(n.get("target_id") == sos_id and n.get("event_type") == "sos.created" for n in disp_notifs)
+    assert any(n.get("target_id") == sos_id and n.get("event_type") == "sos.created" for n in cmd_notifs)
+    assert all(n.get("target_id") != sos_id for n in cit_notifs)
+
+
+def test_corridor_geojson_features_have_ids():
+    import json
+    from pathlib import Path
+    geo = json.loads(Path("backend/data/pilot/nh107_review.geojson").read_text(encoding="utf-8"))
+    features = geo["features"]
+    assert len(features) == 45
+    assert all(f.get("id") and f["id"] == f["properties"]["segment_id"] for f in features)
+

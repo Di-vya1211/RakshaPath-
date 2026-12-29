@@ -9,7 +9,7 @@ import json
 import uuid
 import logging
 from datetime import datetime, timezone
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from raksh_path.config import DB_PATH
 
 logger = logging.getLogger("raksh_path.database")
@@ -556,6 +556,26 @@ def init_db() -> None:
             assigned_to_role TEXT,
             note TEXT,
             track TEXT DEFAULT 'standard',
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    # 20. Mountain Traveller Check-ins (SAFE / NEED_HELP / NO_RESPONSE)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS mountain_checkins (
+            id TEXT PRIMARY KEY,
+            client_event_id TEXT UNIQUE,
+            user_id TEXT,
+            user_role TEXT DEFAULT 'citizen',
+            trail_id TEXT,
+            region_id TEXT,
+            traveller_name TEXT DEFAULT 'Traveller',
+            safety_status TEXT NOT NULL DEFAULT 'SAFE',
+            note TEXT,
+            lat REAL,
+            lon REAL,
+            recorded_at TEXT NOT NULL,
+            expected_return_at TEXT,
             created_at TEXT NOT NULL
         )
     """)
@@ -1912,6 +1932,74 @@ def get_workflow_history(report_id: str) -> List[Dict[str, Any]]:
         "SELECT * FROM report_workflow_history WHERE report_id = ? ORDER BY created_at ASC",
         (report_id,),
     )
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+
+# ----------------- MOUNTAIN CHECK-INS -----------------
+
+def save_mountain_checkin(rec: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """
+    Persists a mountain traveller check-in idempotently on client_event_id.
+    Returns (record, is_duplicate).
+    """
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    ceid = rec.get("client_event_id")
+    if ceid:
+        cursor.execute("SELECT * FROM mountain_checkins WHERE client_event_id = ?", (ceid,))
+        existing = cursor.fetchone()
+        if existing:
+            conn.close()
+            return dict(existing), True
+
+    cursor.execute("""
+        INSERT INTO mountain_checkins (
+            id, client_event_id, user_id, user_role, trail_id, region_id,
+            traveller_name, safety_status, note, lat, lon,
+            recorded_at, expected_return_at, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        rec["id"], ceid, rec.get("user_id"), rec.get("user_role") or "citizen",
+        rec.get("trail_id"), rec.get("region_id"),
+        rec.get("traveller_name") or "Traveller",
+        rec["safety_status"], rec.get("note"),
+        rec.get("lat"), rec.get("lon"),
+        rec["recorded_at"], rec.get("expected_return_at"), rec["created_at"],
+    ))
+    conn.commit()
+    conn.close()
+    return rec, False
+
+
+def list_mountain_checkins(
+    user_id: Optional[str] = None,
+    safety_status: Optional[str] = None,
+    trail_id: Optional[str] = None,
+    region_id: Optional[str] = None,
+    limit: int = 100,
+) -> List[Dict[str, Any]]:
+    clauses: List[str] = []
+    params: List[Any] = []
+    if user_id:
+        clauses.append("user_id = ?")
+        params.append(user_id)
+    if safety_status:
+        clauses.append("safety_status = ?")
+        params.append(safety_status.upper())
+    if trail_id:
+        clauses.append("trail_id = ?")
+        params.append(trail_id)
+    if region_id:
+        clauses.append("region_id = ?")
+        params.append(region_id)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(limit)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(f"SELECT * FROM mountain_checkins {where} ORDER BY recorded_at DESC LIMIT ?", params)
     rows = [dict(r) for r in cursor.fetchall()]
     conn.close()
     return rows

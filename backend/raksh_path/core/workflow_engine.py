@@ -54,11 +54,11 @@ ROLE_GROUPS: Dict[str, str] = {
     "gov_admin": "Government Transport",
 }
 
-# Configurable Final Authority role (defaults to 'admin'; override via FINAL_AUTHORITY_ROLE env var)
-FINAL_AUTHORITY_ROLE: str = normalize_role(os.environ.get("FINAL_AUTHORITY_ROLE", "admin")) or "admin"
+# Configurable Final Authority role (defaults to 'district_officer'; override via FINAL_AUTHORITY_ROLE env var)
+FINAL_AUTHORITY_ROLE: str = normalize_role(os.environ.get("FINAL_AUTHORITY_ROLE", "district_officer")) or "district_officer"
 
 GLOBAL_ROLES: Set[str] = {"admin", "gov_admin"}
-REASSIGN_AUTHORIZED_ROLES: Set[str] = {"dispatcher", "commander", "admin", "gov_admin"}
+REASSIGN_AUTHORIZED_ROLES: Set[str] = {"dispatcher", "commander", "district_officer", "admin", "gov_admin"}
 STAFF_WORKFLOW_ROLES: Set[str] = {
     "field_crew", "dispatcher", "commander", "admin",
     "transport_officer", "district_officer", "depot_manager", "gov_admin",
@@ -70,7 +70,7 @@ EVIDENCE_REQUIRED_STAGES: Set[str] = {"Work completed", "Reopen service"}
 
 def get_final_authority_role() -> str:
     """Returns the currently configured Final Authority role (easy to change via env)."""
-    return normalize_role(os.environ.get("FINAL_AUTHORITY_ROLE", FINAL_AUTHORITY_ROLE)) or "admin"
+    return normalize_role(os.environ.get("FINAL_AUTHORITY_ROLE", FINAL_AUTHORITY_ROLE)) or "district_officer"
 
 
 # Exact state machine matching frontend/src/api/workflow.mjs

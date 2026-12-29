@@ -88,23 +88,80 @@ ESTABLISHED_TREKKING_TRAILS: List[Dict[str, Any]] = [
     },
 ]
 
+VALID_SAFETY_STATUSES = ("SAFE", "NEED_HELP", "NO_RESPONSE")
 _TREK_CHECKINS: Dict[str, Dict[str, Any]] = {}
 
 
-def record_trek_checkin(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _parse_recorded_at(value: Optional[str]) -> str:
+    if not value:
+        return datetime.now(timezone.utc).isoformat()
+    raw = str(value).strip()
+    dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def record_trek_checkin(
+    payload: Dict[str, Any],
+    user_id: Optional[str] = None,
+    user_role: str = "citizen",
+) -> Dict[str, Any]:
+    from raksh_path.db.database import save_mountain_checkin
+
+    raw_status = str(payload.get("safety_status") or "SAFE").strip().upper()
+    if raw_status not in VALID_SAFETY_STATUSES:
+        raise ValueError(f"Invalid safety_status '{raw_status}'. Must be one of {VALID_SAFETY_STATUSES}.")
+
+    recorded_at = _parse_recorded_at(payload.get("recorded_at"))
+    client_event_id = str(payload["client_event_id"]).strip() if payload.get("client_event_id") else None
+    note = str(payload.get("note")).strip() if payload.get("note") is not None else None
+    now_iso = datetime.now(timezone.utc).isoformat()
+
     checkin_id = f"TRKCHK-{uuid.uuid4().hex[:8].upper()}"
     rec = {
+        "id": checkin_id,
         "checkin_id": checkin_id,
+        "client_event_id": client_event_id,
+        "user_id": user_id,
+        "user_role": user_role,
         "trail_id": payload.get("trail_id"),
+        "region_id": payload.get("region_id"),
         "traveller_name": payload.get("traveller_name") or "Traveller",
+        "safety_status": raw_status,
+        "note": note,
         "lat": payload.get("lat"),
         "lon": payload.get("lon"),
+        "recorded_at": recorded_at,
         "expected_return_at": payload.get("expected_return_at"),
-        "checked_in_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": now_iso,
+        "checked_in_at": now_iso,
         "status": "checked_in",
     }
-    _TREK_CHECKINS[checkin_id] = rec
-    return rec
+    saved, is_duplicate = save_mountain_checkin(rec)
+    saved.setdefault("checkin_id", saved["id"])
+    saved.setdefault("checked_in_at", saved.get("created_at"))
+    saved.setdefault("status", "checked_in")
+    saved["duplicate"] = is_duplicate
+    _TREK_CHECKINS[saved["id"]] = saved
+    return saved
+
+
+def list_trek_checkins(
+    user_id: Optional[str] = None,
+    safety_status: Optional[str] = None,
+    trail_id: Optional[str] = None,
+    region_id: Optional[str] = None,
+    limit: int = 100,
+) -> List[Dict[str, Any]]:
+    from raksh_path.db.database import list_mountain_checkins
+    return list_mountain_checkins(
+        user_id=user_id,
+        safety_status=safety_status,
+        trail_id=trail_id,
+        region_id=region_id,
+        limit=limit,
+    )
 
 
 # ---------------------------------------------------------------------------

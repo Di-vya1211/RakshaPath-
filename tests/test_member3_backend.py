@@ -139,6 +139,7 @@ def test_standard_reporting_workflow_and_notifications():
     crew_hdrs, _ = _auth_headers("crew-amb-01", "field_crew", jur_id="prayagraj")
     disp_hdrs, _ = _auth_headers("disp-ems-01", "dispatcher", jur_id="prayagraj")
     cmd_hdrs, _ = _auth_headers("cmd-ndrf-01", "commander", jur_id="prayagraj")
+    dst_hdrs, _ = _auth_headers("dst-01", "district_officer", jur_id="prayagraj")
     adm_hdrs, _ = _auth_headers("admin-sys-01", "admin")
 
     # Submit a field report via API (creates Reported stage + auto-assigns field_crew)
@@ -179,7 +180,7 @@ def test_standard_reporting_workflow_and_notifications():
         (disp_hdrs, "Dispatch verified", "Confirmed via control room", None),
         (cmd_hdrs, "Approved", "Cleared for crew response", None),
         (assigned_crew_hdrs, "Work completed", "Drainage cleared and cones placed", "uploads/photo_evidence.png"),
-        (adm_hdrs, "Resolved", "Verified closed", None),
+        (dst_hdrs, "Resolved", "Verified closed", None),
     ]
     # Note required check on Field verified
     no_note = client.post(
