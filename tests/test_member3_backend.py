@@ -251,14 +251,14 @@ def test_fleet_and_bus_workflow_tracks():
             "password_hash": hash_password("TestPass123!"),
         })
 
-    crew_hdrs, _ = _auth_headers("crew-amb-01", "field_crew")
-    disp_hdrs, _ = _auth_headers("disp-ems-01", "dispatcher")
-    cmd_hdrs, _ = _auth_headers("cmd-ndrf-01", "commander")
-    safety_hdrs, _ = _auth_headers("saf-01", "safety_officer")
-    fleet_hdrs, _ = _auth_headers("flt-01", "fleet_manager")
-    trn_hdrs, _ = _auth_headers("trn-01", "transport_officer")
-    dst_hdrs, _ = _auth_headers("dst-01", "district_officer")
-    dep_hdrs, _ = _auth_headers("dep-01", "depot_manager")
+    crew_hdrs, _ = _auth_headers("crew-amb-01", "field_crew", jur_id="prayagraj")
+    disp_hdrs, _ = _auth_headers("disp-ems-01", "dispatcher", jur_id="prayagraj")
+    cmd_hdrs, _ = _auth_headers("cmd-ndrf-01", "commander", jur_id="prayagraj")
+    safety_hdrs, _ = _auth_headers("saf-01", "safety_officer", jur_id="prayagraj")
+    fleet_hdrs, _ = _auth_headers("flt-01", "fleet_manager", jur_id="prayagraj")
+    trn_hdrs, _ = _auth_headers("trn-01", "transport_officer", jur_id="prayagraj")
+    dst_hdrs, _ = _auth_headers("dst-01", "district_officer", jur_id="prayagraj")
+    dep_hdrs, _ = _auth_headers("dep-01", "depot_manager", jur_id="prayagraj")
     gov_hdrs, _ = _auth_headers("gov-01", "gov_admin")
 
     # Fleet track
@@ -268,7 +268,7 @@ def test_fleet_and_bus_workflow_tracks():
         data={"region_id": "prayagraj", "report_type": "fleet", "hazard_type": "damaged_road", "lat": "25.44", "lon": "81.85", "severity": "2"},
     ).json()["report"]
     f_rep = f_resp["id"]
-    f_crew_hdrs, _ = _auth_headers(f_resp["assigned_to_user_id"], "field_crew")
+    f_crew_hdrs, _ = _auth_headers(f_resp["assigned_to_user_id"], "field_crew", jur_id="prayagraj")
     for hdrs, st, note in [
         (f_crew_hdrs, "Assigned", None),
         (f_crew_hdrs, "Accepted", None),
@@ -289,7 +289,7 @@ def test_fleet_and_bus_workflow_tracks():
         data={"region_id": "prayagraj", "report_type": "bus", "hazard_type": "flooded_road", "lat": "25.43", "lon": "81.84", "severity": "3"},
     ).json()["report"]
     b_rep = b_resp["id"]
-    b_crew_hdrs, _ = _auth_headers(b_resp["assigned_to_user_id"], "field_crew")
+    b_crew_hdrs, _ = _auth_headers(b_resp["assigned_to_user_id"], "field_crew", jur_id="prayagraj")
     for hdrs, st, note in [
         (b_crew_hdrs, "Assigned", None),
         (b_crew_hdrs, "Accepted", None),
@@ -551,10 +551,10 @@ def test_ml_feedback_label_verified_defaults_zero_and_requires_authorized_role()
         data={"region_id": "prayagraj", "report_type": "hazard", "hazard_type": "flooded_road", "lat": "25.4358", "lon": "81.8463", "water_depth_cm": "30"},
     ).json()["report"]
     r1 = r1_resp["id"]
-    r1_crew_hdrs, _ = _auth_headers(r1_resp["assigned_to_user_id"], "field_crew")
+    r1_crew_hdrs, _ = _auth_headers(r1_resp["assigned_to_user_id"], "field_crew", jur_id="prayagraj")
     for st, note in [("Assigned", None), ("Accepted", None), ("Arrived", None), ("Field verified", "Site reached")]:
         assert client.post(f"/api/v1/workflow/reports/{r1}/transition", headers=r1_crew_hdrs, json={"next_stage": st, "note": note or ""}).status_code == 200
-    verify_field_report(r1, "verified", "cit-01", "citizen", "unauthorized")
+    verify_field_report(r1, "verified", "cit-01", "citizen", "unauthorized", verifier_region_id="prayagraj")
     s1 = next(s for s in get_ml_feedback_samples(limit=50) if s["report_id"] == r1)
     assert s1["label_verified"] == 0
 
@@ -565,27 +565,27 @@ def test_ml_feedback_label_verified_defaults_zero_and_requires_authorized_role()
         data={"region_id": "prayagraj", "report_type": "hazard", "hazard_type": "flooded_road", "lat": "25.4358", "lon": "81.8463", "water_depth_cm": "35"},
     ).json()["report"]
     r2 = r2_resp["id"]
-    r2_crew_hdrs, _ = _auth_headers(r2_resp["assigned_to_user_id"], "field_crew")
+    r2_crew_hdrs, _ = _auth_headers(r2_resp["assigned_to_user_id"], "field_crew", jur_id="prayagraj")
     for st, note in [("Assigned", None), ("Accepted", None), ("Arrived", None), ("Field verified", "Site reached")]:
         assert client.post(f"/api/v1/workflow/reports/{r2}/transition", headers=r2_crew_hdrs, json={"next_stage": st, "note": note or ""}).status_code == 200
-    verify_field_report(r2, "verified", "disp-01", "dispatcher", "confirmed")
+    verify_field_report(r2, "verified", "disp-01", "dispatcher", "confirmed", verifier_region_id="prayagraj")
     s2 = next(s for s in get_ml_feedback_samples(limit=50) if s["report_id"] == r2)
     assert s2["label_verified"] == 1
     assert s2["observed_depth_m"] == 0.35
 
     # Citizen-entered depth without authorized measurement -> NULL and label_verified=0
     cit_hdrs, _ = _auth_headers("cit-depth-01", "citizen")
-    disp_hdrs, _ = _auth_headers("disp-depth-01", "dispatcher")
+    disp_hdrs, _ = _auth_headers("disp-depth-01", "dispatcher", jur_id="prayagraj")
     r3_resp = client.post(
         "/reports",
         headers=cit_hdrs,
         json={"region_id": "prayagraj", "hazard_type": "flooded_road", "lat": 25.4358, "lon": 81.8463, "water_depth_cm": 32},
     ).json()
     r3 = r3_resp["id"]
-    r3_crew_hdrs, _ = _auth_headers(r3_resp["report"]["assigned_to_user_id"], "field_crew")
+    r3_crew_hdrs, _ = _auth_headers(r3_resp["report"]["assigned_to_user_id"], "field_crew", jur_id="prayagraj")
     for st, note in [("Assigned", None), ("Accepted", None), ("Arrived", None), ("Field verified", "Site reached")]:
         assert client.post(f"/api/v1/workflow/reports/{r3}/transition", headers=r3_crew_hdrs, json={"next_stage": st, "note": note or ""}).status_code == 200
-    verify_field_report(r3, "verified", "disp-01", "dispatcher", "no measurement yet")
+    verify_field_report(r3, "verified", "disp-01", "dispatcher", "no measurement yet", verifier_region_id="prayagraj")
     s3 = next(s for s in get_ml_feedback_samples(limit=50) if s["report_id"] == r3)
     assert s3["observed_depth_m"] is None
     assert s3["label_verified"] == 0

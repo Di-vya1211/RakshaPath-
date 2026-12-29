@@ -145,7 +145,8 @@ def test_complete_crew_to_officer_hungarian_to_crew_e2e_workflow():
 
         # Advance through assigned Field Crew stages before dispatcher verification
         from raksh_path.core.security import create_access_token
-        fc_tok, _ = create_access_token(report["assigned_to_user_id"], "field_crew", ["field_crew"], "Assigned Crew", is_demo=True)
+        fc_tok, _ = create_access_token(report["assigned_to_user_id"], "field_crew", ["field_crew"], "Assigned Crew", jurisdiction_id="prayagraj", is_demo=True)
+        disp_ver_tok, _ = create_access_token("disp-e2e-01", "dispatcher", ["dispatcher"], "E2E Dispatcher", jurisdiction_id="prayagraj", is_demo=True)
         for st, note in [("Assigned", None), ("Accepted", None), ("Arrived", None), ("Field verified", "Confirmed on site")]:
             st_res = client.post(
                 f"/api/v1/workflow/reports/{report['id']}/transition",
@@ -157,7 +158,7 @@ def test_complete_crew_to_officer_hungarian_to_crew_e2e_workflow():
         # 5. Dispatcher verifies roadblock -> Hungarian re-optimization recalculates route
         verify_resp = client.post(
             f"/reports/field/{report['id']}/verify",
-            headers={"Authorization": f"Bearer {disp_tok}"},
+            headers={"Authorization": f"Bearer {disp_ver_tok}"},
             json={"status": "verified", "notes": "Verified photo and coordinates"},
         )
         assert verify_resp.status_code == 200

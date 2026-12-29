@@ -276,7 +276,11 @@ def initialize_report_workflow(
 def _check_region_access(actor_role: str, actor_region_id: Optional[str], report_region_id: Optional[str]) -> None:
     if actor_role in GLOBAL_ROLES:
         return
-    if actor_region_id and report_region_id and actor_region_id != report_region_id:
+    if not actor_region_id:
+        raise PermissionError(
+            f"Region assignment required: role '{actor_role}' with no jurisdiction_id cannot access regional reports."
+        )
+    if report_region_id and actor_region_id != report_region_id:
         raise PermissionError(
             f"Region mismatch: actor region '{actor_region_id}' cannot access report in region '{report_region_id}'."
         )
@@ -609,7 +613,9 @@ def can_view_report_timeline(report: Dict[str, Any], user: Dict[str, Any]) -> bo
         return True
     if role in ("dispatcher", "commander", "district_officer", "transport_officer", "depot_manager", "safety_officer", "fleet_manager", "company_admin"):
         user_region = user.get("jurisdiction_id")
-        if user_region and report.get("region_id") and user_region != report.get("region_id"):
+        if not user_region:
+            return False
+        if report.get("region_id") and user_region != report.get("region_id"):
             return False
         return True
     return False
@@ -644,7 +650,9 @@ def get_workflow_queue_for_role(
 ) -> List[Dict[str, Any]]:
     canonical = normalize_role(role)
     effective_region = region_id
-    if canonical not in GLOBAL_ROLES and user_region_id:
+    if canonical in STAFF_WORKFLOW_ROLES and canonical not in GLOBAL_ROLES:
+        if not user_region_id:
+            return []
         if region_id and region_id != user_region_id:
             return []
         effective_region = user_region_id

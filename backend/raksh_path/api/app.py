@@ -760,8 +760,9 @@ def _notify_command_roles(
         if not (user_roles & target_role_set):
             continue
         u_region = u.get("jurisdiction_id")
-        if region_id and u_region and u_region != region_id:
-            continue
+        if region_id and not (user_roles & {"admin", "gov_admin"}):
+            if not u_region or u_region != region_id:
+                continue
         notif = create_notification(
             title=title,
             message=message,
@@ -855,7 +856,9 @@ def get_mountain_checkins(
     if role in _MOUNTAIN_RESPONDER_ROLES:
         eff_region = region_id
         user_region = user.get("jurisdiction_id")
-        if role not in ("admin", "gov_admin") and user_region:
+        if role not in ("admin", "gov_admin"):
+            if not user_region:
+                return {"success": True, "count": 0, "checkins": []}
             if region_id and region_id != user_region:
                 return {"success": True, "count": 0, "checkins": []}
             eff_region = user_region

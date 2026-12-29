@@ -259,11 +259,9 @@ class WebSocketManager:
         if not self._is_role_allowed(conn.role, event_type):
             return False
 
-        # Enforce region scope for non-global roles
+        # Enforce region scope for non-global roles (NULL jurisdiction gets no regional access)
         if region_id and conn.role not in GLOBAL_MONITOR_ROLES:
-            if conn.region_id and conn.region_id != region_id:
-                return False
-            if conn.role == "field_crew" and not conn.region_id:
+            if not conn.region_id or conn.region_id != region_id:
                 return False
         return True
 

@@ -260,8 +260,12 @@ def verify_field_report(
     if not existing:
         raise ValueError(f"Field report '{report_id}' not found")
 
-    if verifier_role not in ("admin", "gov_admin") and verifier_region_id and existing.get("region_id"):
-        if verifier_region_id != existing.get("region_id"):
+    if verifier_role not in ("admin", "gov_admin"):
+        if not verifier_region_id:
+            raise PermissionError(
+                f"Region assignment required: verifier role '{verifier_role}' with no jurisdiction_id cannot verify reports."
+            )
+        if existing.get("region_id") and verifier_region_id != existing.get("region_id"):
             raise PermissionError(
                 f"Region mismatch: verifier region '{verifier_region_id}' cannot verify report in '{existing.get('region_id')}'."
             )

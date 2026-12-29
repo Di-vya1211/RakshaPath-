@@ -756,3 +756,90 @@ def test_field_report_client_report_id_per_reporter_and_anonymous():
     assert anon1.json()["id"] not in (id_a, rb.json()["id"])
     assert anon2.json()["id"] not in (id_a, rb.json()["id"], anon1.json()["id"])
 
+
+def test_null_jurisdiction_staff_denied_regional_access():
+    cit = _make_user("null-cit", "citizen", "prayagraj")
+    crew_reg = _make_user("null-crew-reg", "field_crew", "prayagraj")
+    # Non-admin staff with jurisdiction_id=None
+    disp_null_tok, _ = create_access_token("disp-null-01", "dispatcher", ["dispatcher"], "No Region Disp", jurisdiction_id=None, is_demo=True)
+    disp_null_hdrs = {"Authorization": f"Bearer {disp_null_tok}"}
+    crew_null_tok, _ = create_access_token("crew-null-01", "field_crew", ["field_crew"], "No Region Crew", jurisdiction_id=None, is_demo=True)
+    crew_null_hdrs = {"Authorization": f"Bearer {crew_null_tok}"}
+    admin_null_tok, _ = create_access_token("admin-null-01", "admin", ["admin"], "Global Admin", jurisdiction_id=None, is_demo=True)
+    admin_null_hdrs = {"Authorization": f"Bearer {admin_null_tok}"}
+
+    report_id = _submit_citizen_report(cit, "prayagraj")
+
+    # Timeline denied for non-admin NULL-region staff, allowed for global admin
+    assert client.get(f"/api/v1/workflow/reports/{report_id}/timeline", headers=disp_null_hdrs).status_code == 403
+    assert client.get(f"/api/v1/workflow/reports/{report_id}/timeline", headers=admin_null_hdrs).status_code == 200
+
+    # Queue empty for non-admin NULL-region staff
+    assert client.get("/api/v1/workflow/queue", headers=disp_null_hdrs).json()["reports"] == []
+    assert client.get("/api/v1/workflow/queue", headers=crew_null_hdrs).json()["reports"] == []
+
+    # Transition & reassign denied for non-admin NULL-region staff
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/transition",
+        headers=crew_null_hdrs,
+        json={"next_stage": "Assigned"},
+    ).status_code == 403
+    assert client.post(
+        f"/api/v1/workflow/reports/{report_id}/reassign",
+        headers=disp_null_hdrs,
+        json={"target_user_id": crew_reg["user_id"], "reason": "attempt"},
+    ).status_code == 403
+
+    # Verify denied for non-admin NULL-region staff
+    assert client.post(
+        f"/reports/field/{report_id}/verify",
+        headers=disp_null_hdrs,
+        json={"status": "verified", "notes": "no region"},
+    ).status_code == 409
+
+    # Mountain check-in list empty for non-admin NULL-region responder
+    client.post(
+        "/api/v1/mountain/checkin",
+        headers=cit["headers"],
+        json={"region_id": "prayagraj", "safety_status": "SAFE", "note": "TEST region check"},
+    )
+    assert client.get("/api/v1/mountain/checkins", headers=disp_null_hdrs).json()["checkins"] == []
+
+    # WebSocket denies regional workflow events to NULL-region non-global staff
+    mgr = WebSocketManager()
+    class _FakeWS:
+        def __init__(self):
+            self.messages = []
+        async def accept(self): pass
+        async def send_json(self, msg): self.messages.append(msg)
+
+    async def _run():
+        ws_null = _FakeWS()
+        ws_admin = _FakeWS()
+        await mgr.connect(ws_null, token=disp_null_tok, region_id=None)
+        await mgr.connect(ws_admin, token=admin_null_tok, region_id=None)
+        await mgr.broadcast("workflow.transitioned", {"report_id": report_id}, region_id="prayagraj")
+        assert "workflow.transitioned" not in [m["event_type"] for m in ws_null.messages]
+        assert "workflow.transitioned" in [m["event_type"] for m in ws_admin.messages]
+    asyncio.run(_run())
+
+
+def test_is_test_rows_excluded_from_ml_training():
+    from raksh_path.core.reporting import is_training_eligible_sample
+    assert is_training_eligible_sample({
+        "id": "MLF-CLEAN",
+        "report_id": "FREP-CLEAN",
+        "label_verified": 1,
+        "observed_depth_m": 0.4,
+        "data_origin": "live",
+        "is_test": 1,
+    }) is False
+    assert is_training_eligible_sample({
+        "id": "MLF-REAL",
+        "report_id": "FREP-REAL",
+        "label_verified": 1,
+        "observed_depth_m": 0.4,
+        "data_origin": "live",
+        "is_test": 0,
+    }, report={"data_origin": "live", "reporter_id": "cit-1", "verified_by": "disp-1"}) is True
+

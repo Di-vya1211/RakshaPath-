@@ -250,7 +250,8 @@ def test_field_crew_media_reporting_and_verification_gate():
 
     # Advance through assigned Field Crew stages before dispatcher verification
     from raksh_path.core.security import create_access_token
-    fc_tok, _ = create_access_token(rep["assigned_to_user_id"], "field_crew", ["field_crew"], "Assigned Crew", is_demo=True)
+    fc_tok, _ = create_access_token(rep["assigned_to_user_id"], "field_crew", ["field_crew"], "Assigned Crew", jurisdiction_id="prayagraj", is_demo=True)
+    disp_tok, _ = create_access_token("disp-rt-01", "dispatcher", ["dispatcher"], "Dispatcher", jurisdiction_id="prayagraj", is_demo=True)
     for st, note in [("Assigned", None), ("Accepted", None), ("Arrived", None), ("Field verified", "Confirmed via photo")]:
         st_res = client.post(
             f"/api/v1/workflow/reports/{rep['id']}/transition",
