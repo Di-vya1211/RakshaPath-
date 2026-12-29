@@ -461,13 +461,19 @@ def test_mountain_checkin_dedup_access_and_need_help_notifications():
     # Unauthenticated list denied
     assert client.get("/api/v1/mountain/checkins").status_code == 401
 
-    # Invalid safety_status rejected
+    # Invalid safety_status and server-only NO_RESPONSE rejected
     bad = client.post(
         "/api/v1/mountain/checkin",
         headers=cit_a["headers"],
         json={"safety_status": "MAYBE", "trail_id": "TRK-UK-VOF"},
     )
     assert bad.status_code == 422, bad.text
+    no_resp = client.post(
+        "/api/v1/mountain/checkin",
+        headers=cit_a["headers"],
+        json={"safety_status": "NO_RESPONSE", "trail_id": "TRK-UK-VOF"},
+    )
+    assert no_resp.status_code == 422, no_resp.text
 
     # SAFE check-in saved with client_event_id, note, recorded_at
     ceid_safe = f"EVT-SAFE-{uuid.uuid4().hex[:8]}"
@@ -494,7 +500,7 @@ def test_mountain_checkin_dedup_access_and_need_help_notifications():
     assert r1.json()["duplicate"] is False
     assert r1.json()["auto_dispatch"] is False
 
-    # Duplicate client_event_id returns same record without duplicating
+    # Duplicate client_event_id returns same record ONLY for the same authenticated user
     r1_dup = client.post(
         "/api/v1/mountain/checkin",
         headers=cit_a["headers"],
@@ -509,6 +515,55 @@ def test_mountain_checkin_dedup_access_and_need_help_notifications():
     assert r1_dup.status_code == 200, r1_dup.text
     assert r1_dup.json()["duplicate"] is True
     assert r1_dup.json()["checkin"]["id"] == c1["id"]
+
+    # Another authenticated user reusing the SAME client_event_id MUST get a new record, never User A's
+    r_b_same_ceid = client.post(
+        "/api/v1/mountain/checkin",
+        headers=cit_b["headers"],
+        json={
+            "trail_id": "TRK-UK-VOF",
+            "region_id": "dehradun",
+            "safety_status": "SAFE",
+            "note": "Citizen B own check-in",
+            "client_event_id": ceid_safe,
+        },
+    )
+    assert r_b_same_ceid.status_code == 200, r_b_same_ceid.text
+    assert r_b_same_ceid.json()["duplicate"] is False
+    assert r_b_same_ceid.json()["checkin"]["id"] != c1["id"]
+
+    # Anonymous callers reusing User A's OR another anonymous caller's client_event_id MUST NEVER receive an existing record
+    r_anon_1 = client.post(
+        "/api/v1/mountain/checkin",
+        json={
+            "trail_id": "TRK-UK-VOF",
+            "region_id": "dehradun",
+            "safety_status": "SAFE",
+            "note": "Anon 1",
+            "client_event_id": ceid_safe,
+        },
+    )
+    assert r_anon_1.status_code == 200, r_anon_1.text
+    assert r_anon_1.json()["duplicate"] is False
+    assert r_anon_1.json()["checkin"]["id"] not in (c1["id"], r_b_same_ceid.json()["checkin"]["id"])
+
+    r_anon_2 = client.post(
+        "/api/v1/mountain/checkin",
+        json={
+            "trail_id": "TRK-UK-VOF",
+            "region_id": "dehradun",
+            "safety_status": "SAFE",
+            "note": "Anon 2",
+            "client_event_id": ceid_safe,
+        },
+    )
+    assert r_anon_2.status_code == 200, r_anon_2.text
+    assert r_anon_2.json()["duplicate"] is False
+    assert r_anon_2.json()["checkin"]["id"] not in (
+        c1["id"],
+        r_b_same_ceid.json()["checkin"]["id"],
+        r_anon_1.json()["checkin"]["id"],
+    )
 
     # NEED_HELP immediately visible to Dispatcher & Commander (NO auto-dispatch)
     ceid_help = f"EVT-HELP-{uuid.uuid4().hex[:8]}"

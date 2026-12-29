@@ -369,7 +369,7 @@ CREATE TABLE IF NOT EXISTS report_workflow_history (
 
 CREATE TABLE IF NOT EXISTS mountain_checkins (
     id TEXT PRIMARY KEY,
-    client_event_id TEXT UNIQUE,
+    client_event_id TEXT,
     user_id TEXT,
     user_role TEXT DEFAULT 'citizen',
     trail_id TEXT,
@@ -385,6 +385,9 @@ CREATE TABLE IF NOT EXISTS mountain_checkins (
     created_at TEXT NOT NULL
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mountain_checkins_user_event
+    ON mountain_checkins(user_id, client_event_id)
+    WHERE user_id IS NOT NULL AND client_event_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_mountain_checkins_user_id ON mountain_checkins(user_id);
 CREATE INDEX IF NOT EXISTS idx_mountain_checkins_safety_status ON mountain_checkins(safety_status);
 CREATE INDEX IF NOT EXISTS idx_mountain_checkins_region_id ON mountain_checkins(region_id);

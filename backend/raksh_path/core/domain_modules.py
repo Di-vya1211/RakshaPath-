@@ -89,6 +89,7 @@ ESTABLISHED_TREKKING_TRAILS: List[Dict[str, Any]] = [
 ]
 
 VALID_SAFETY_STATUSES = ("SAFE", "NEED_HELP", "NO_RESPONSE")
+CLIENT_ALLOWED_SAFETY_STATUSES = ("SAFE", "NEED_HELP")
 _TREK_CHECKINS: Dict[str, Dict[str, Any]] = {}
 
 
@@ -110,8 +111,11 @@ def record_trek_checkin(
     from raksh_path.db.database import save_mountain_checkin
 
     raw_status = str(payload.get("safety_status") or "SAFE").strip().upper()
-    if raw_status not in VALID_SAFETY_STATUSES:
-        raise ValueError(f"Invalid safety_status '{raw_status}'. Must be one of {VALID_SAFETY_STATUSES}.")
+    if raw_status not in CLIENT_ALLOWED_SAFETY_STATUSES:
+        raise ValueError(
+            f"Invalid safety_status '{raw_status}'. Clients may only submit {CLIENT_ALLOWED_SAFETY_STATUSES}; "
+            "NO_RESPONSE is server-assigned only."
+        )
 
     recorded_at = _parse_recorded_at(payload.get("recorded_at"))
     client_event_id = str(payload["client_event_id"]).strip() if payload.get("client_event_id") else None

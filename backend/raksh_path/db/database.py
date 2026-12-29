@@ -564,7 +564,7 @@ def init_db() -> None:
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS mountain_checkins (
             id TEXT PRIMARY KEY,
-            client_event_id TEXT UNIQUE,
+            client_event_id TEXT,
             user_id TEXT,
             user_role TEXT DEFAULT 'citizen',
             trail_id TEXT,
@@ -578,6 +578,11 @@ def init_db() -> None:
             expected_return_at TEXT,
             created_at TEXT NOT NULL
         )
+    """)
+    cursor.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_mountain_checkins_user_event
+        ON mountain_checkins(user_id, client_event_id)
+        WHERE user_id IS NOT NULL AND client_event_id IS NOT NULL
     """)
 
     conn.commit()
@@ -1941,37 +1946,43 @@ def get_workflow_history(report_id: str) -> List[Dict[str, Any]]:
 
 def save_mountain_checkin(rec: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     """
-    Persists a mountain traveller check-in idempotently on client_event_id.
+    Persists a mountain traveller check-in idempotently on (user_id, client_event_id).
+    Never returns another user's record; anonymous submissions (user_id is None) are never deduplicated.
     Returns (record, is_duplicate).
     """
     conn = get_db_connection()
-    cursor = conn.cursor()
-    ceid = rec.get("client_event_id")
-    if ceid:
-        cursor.execute("SELECT * FROM mountain_checkins WHERE client_event_id = ?", (ceid,))
-        existing = cursor.fetchone()
-        if existing:
-            conn.close()
-            return dict(existing), True
+    try:
+        cursor = conn.cursor()
+        ceid = rec.get("client_event_id")
+        uid = rec.get("user_id")
+        if uid and ceid:
+            cursor.execute(
+                "SELECT * FROM mountain_checkins WHERE user_id = ? AND client_event_id = ?",
+                (uid, ceid),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                return dict(existing), True
 
-    cursor.execute("""
-        INSERT INTO mountain_checkins (
-            id, client_event_id, user_id, user_role, trail_id, region_id,
-            traveller_name, safety_status, note, lat, lon,
-            recorded_at, expected_return_at, created_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        rec["id"], ceid, rec.get("user_id"), rec.get("user_role") or "citizen",
-        rec.get("trail_id"), rec.get("region_id"),
-        rec.get("traveller_name") or "Traveller",
-        rec["safety_status"], rec.get("note"),
-        rec.get("lat"), rec.get("lon"),
-        rec["recorded_at"], rec.get("expected_return_at"), rec["created_at"],
-    ))
-    conn.commit()
-    conn.close()
-    return rec, False
+        cursor.execute("""
+            INSERT INTO mountain_checkins (
+                id, client_event_id, user_id, user_role, trail_id, region_id,
+                traveller_name, safety_status, note, lat, lon,
+                recorded_at, expected_return_at, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            rec["id"], ceid, uid, rec.get("user_role") or "citizen",
+            rec.get("trail_id"), rec.get("region_id"),
+            rec.get("traveller_name") or "Traveller",
+            rec["safety_status"], rec.get("note"),
+            rec.get("lat"), rec.get("lon"),
+            rec["recorded_at"], rec.get("expected_return_at"), rec["created_at"],
+        ))
+        conn.commit()
+        return rec, False
+    finally:
+        conn.close()
 
 
 def list_mountain_checkins(
