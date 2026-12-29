@@ -123,6 +123,10 @@ def submit_field_report(
     if vehicle_accessibility not in VALID_ACCESSIBILITY:
         vehicle_accessibility = "impassable"
 
+    # Map NH107 pilot corridor reports to 'rudraprayag' server-side; reject out-of-corridor claims.
+    from raksh_path.core.pilot_region import resolve_report_region
+    region_id = resolve_report_region(region_id, lat, lon)
+
     created_ts = reported_at or datetime.now(timezone.utc).isoformat()
     checks = evaluate_report_checks(
         region_id=region_id,
@@ -298,17 +302,19 @@ def verify_field_report(
     ml_sample_recorded = False
 
     if new_status == "verified":
+        from raksh_path.config import DATA_DIR
         region_id = existing.get("region_id", "prayagraj")
-        if router.region_id != region_id:
+        has_real_graph = (DATA_DIR / f"{region_id}_road_graph.json").exists()
+        if has_real_graph and router.region_id != region_id:
             router.switch_region(region_id)
 
-        G = router.G
+        G = router.G if has_real_graph else None
         u_node = existing.get("u_node")
         v_node = existing.get("v_node")
         target_edge_attrs = None
         target_edge_id = None
 
-        if u_node and v_node and G.has_edge(u_node, v_node):
+        if G is not None and u_node and v_node and G.has_edge(u_node, v_node):
             target_edge_attrs = G[u_node][v_node][0]
             if existing.get("vehicle_accessibility") == "impassable":
                 G[u_node][v_node][0]["is_blocked_by_report"] = True
@@ -316,7 +322,7 @@ def verify_field_report(
                 if existing.get("vehicle_accessibility") == "impassable":
                     G[v_node][u_node][0]["is_blocked_by_report"] = True
             graph_updated = True
-        elif existing.get("lat") is not None and existing.get("lon") is not None:
+        elif G is not None and existing.get("lat") is not None and existing.get("lon") is not None:
             nearest = _find_nearest_edge(float(existing["lat"]), float(existing["lon"]))
             if nearest:
                 nu, nv, nk, nattrs = nearest

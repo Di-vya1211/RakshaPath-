@@ -843,3 +843,106 @@ def test_is_test_rows_excluded_from_ml_training():
         "is_test": 0,
     }, report={"data_origin": "live", "reporter_id": "cit-1", "verified_by": "disp-1"}) is True
 
+
+def test_nh107_rudraprayag_region_mapping_and_access():
+    from pathlib import Path
+    from raksh_path.regions import region_manager
+
+    # 1. rudraprayag is registered in regions.yaml and has NO invented road graph
+    assert "rudraprayag" in region_manager.regions
+    assert region_manager.regions["rudraprayag"].get("routing_graph_available") is False
+    assert not Path("backend/data/rudraprayag_road_graph.json").exists()
+
+    # Setup isolated users
+    cit = _make_user("nh107-cit", "citizen", "rudraprayag")
+    crew_rp = _make_user("nh107-crew", "field_crew", "rudraprayag")
+    disp_rp = _make_user("nh107-disp", "dispatcher", "rudraprayag")
+    cmd_rp = _make_user("nh107-cmd", "commander", "rudraprayag")
+    dst_rp = _make_user("nh107-dst", "district_officer", "rudraprayag")
+    disp_pry = _make_user("nh107-pry-disp", "dispatcher", "prayagraj")
+    disp_null_tok, _ = create_access_token("nh107-null-disp", "dispatcher", ["dispatcher"], "Null Disp", jurisdiction_id=None, is_demo=True)
+    disp_null_hdrs = {"Authorization": f"Bearer {disp_null_tok}"}
+
+    # 2. Out-of-corridor report claiming rudraprayag or nh107 MUST be rejected (422)
+    out1 = client.post(
+        "/reports",
+        headers=cit["headers"],
+        json={"region_id": "rudraprayag", "lat": 25.4358, "lon": 81.8463, "description": "Outside NH107"},
+    )
+    assert out1.status_code == 422, out1.text
+    out2 = client.post(
+        "/reports",
+        headers=cit["headers"],
+        json={"region_id": "nh107", "lat": 25.4358, "lon": 81.8463, "description": "Outside NH107"},
+    )
+    assert out2.status_code == 422, out2.text
+
+    # 3. On-corridor report (real first coord from nh107_review.geojson) maps server-side to rudraprayag
+    on_res = client.post(
+        "/reports",
+        headers=cit["headers"],
+        json={"region_id": "nh107", "lat": 30.52783, "lon": 79.08275, "hazard_type": "landslide", "description": "TEST NH107 slide"},
+    )
+    assert on_res.status_code == 200, on_res.text
+    rep = on_res.json()["report"]
+    rep_id = rep["id"]
+    assert rep["region_id"] == "rudraprayag"
+
+    # Also maps when region_id defaulted to prayagraj but coordinates are inside NH107
+    on_def = client.post(
+        "/reports",
+        headers=cit["headers"],
+        json={"lat": 30.52783, "lon": 79.08275, "hazard_type": "landslide", "description": "TEST NH107 default region"},
+    )
+    assert on_def.status_code == 200, on_def.text
+    assert on_def.json()["report"]["region_id"] == "rudraprayag"
+
+    # 4. Access checks: rudraprayag staff CAN access; prayagraj & NULL staff CANNOT
+    assert client.get(f"/api/v1/workflow/reports/{rep_id}/timeline", headers=disp_rp["headers"]).status_code == 200
+    assert client.get(f"/api/v1/workflow/reports/{rep_id}/timeline", headers=disp_pry["headers"]).status_code == 403
+    assert client.get(f"/api/v1/workflow/reports/{rep_id}/timeline", headers=disp_null_hdrs).status_code == 403
+
+    assert client.get("/api/v1/workflow/queue", headers=disp_pry["headers"]).json()["reports"] == [] or all(
+        r["id"] != rep_id for r in client.get("/api/v1/workflow/queue", headers=disp_pry["headers"]).json()["reports"]
+    )
+    assert client.get("/api/v1/workflow/queue", headers=disp_null_hdrs).json()["reports"] == []
+
+    # Step through full workflow using rudraprayag staff (and verify no synthetic graph is created)
+    assigned_uid = rep["assigned_to_user_id"]
+    assigned_tok, _ = create_access_token(assigned_uid, "field_crew", ["field_crew"], "RP Crew", jurisdiction_id="rudraprayag", is_demo=True)
+    assigned_hdrs = {"Authorization": f"Bearer {assigned_tok}"}
+
+    for st, note in [("Assigned", ""), ("Accepted", ""), ("Arrived", ""), ("Field verified", "TEST slide confirmed")]:
+        assert client.post(
+            f"/api/v1/workflow/reports/{rep_id}/transition",
+            headers=assigned_hdrs,
+            json={"next_stage": st, "note": note},
+        ).status_code == 200
+
+    # Other-region & NULL-region dispatchers cannot verify
+    assert client.post(f"/reports/field/{rep_id}/verify", headers=disp_pry["headers"], json={"status": "verified"}).status_code == 409
+    assert client.post(f"/reports/field/{rep_id}/verify", headers=disp_null_hdrs, json={"status": "verified"}).status_code == 409
+
+    # rudraprayag dispatcher verifies WITHOUT inventing a routing graph
+    v_ok = client.post(f"/reports/field/{rep_id}/verify", headers=disp_rp["headers"], json={"status": "verified", "notes": "Verified on NH107"})
+    assert v_ok.status_code == 200, v_ok.text
+    assert v_ok.json()["graph_updated"] is False
+    assert not Path("backend/data/rudraprayag_road_graph.json").exists()
+
+    # Complete workflow through Commander -> Field Team -> District Officer
+    assert client.post(f"/api/v1/workflow/reports/{rep_id}/transition", headers=disp_rp["headers"], json={"next_stage": "Dispatch verified", "note": "OK"}).status_code == 200
+    r_app = client.post(f"/api/v1/workflow/reports/{rep_id}/transition", headers=cmd_rp["headers"], json={"next_stage": "Approved", "note": "OK"})
+    assert r_app.status_code == 200
+    ft_uid = r_app.json()["report"]["assigned_to_user_id"]
+    ft_tok, _ = create_access_token(ft_uid, "field_crew", ["field_crew"], "RP Team", jurisdiction_id="rudraprayag", is_demo=True)
+    assert client.post(
+        f"/api/v1/workflow/reports/{rep_id}/transition",
+        headers={"Authorization": f"Bearer {ft_tok}"},
+        json={"next_stage": "Work completed", "note": "Debris cleared", "evidence_ref": "uploads/nh107_proof.png"},
+    ).status_code == 200
+    assert client.post(
+        f"/api/v1/workflow/reports/{rep_id}/transition",
+        headers=dst_rp["headers"],
+        json={"next_stage": "Resolved", "note": "Closed by Rudraprayag District Officer"},
+    ).status_code == 200
+

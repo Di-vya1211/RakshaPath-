@@ -520,6 +520,28 @@ regions:
         lat: 30.3190
         lon: 78.0340
 
+  rudraprayag:
+    id: "rudraprayag"
+    name: "Rudraprayag (NH107 Pilot)"
+    state: "Uttarakhand"
+    routing_graph_available: false
+    corridor: "NH107"
+    center:
+      lat: 30.5902
+      lon: 79.0411
+    bbox:
+      min_lat: 30.52783
+      max_lat: 30.6525762
+      min_lon: 78.996756
+      max_lon: 79.08539
+    rivers: []
+    terrain:
+      min_elevation_m: null
+      max_elevation_m: null
+      avg_slope_pct: null
+    hospitals: []
+    fire_stations: []
+
   agra:
     id: "agra"
     name: "Agra"

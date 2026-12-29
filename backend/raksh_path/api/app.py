@@ -2281,6 +2281,8 @@ async def create_field_report(
             create_linked_incident=True,
             data_origin="live",
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     return {"success": True, "report": saved}
@@ -2510,6 +2512,8 @@ def create_traveller_report(
             client_report_id=payload.get("client_report_id"),
             reported_at=payload.get("reported_at"),
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     rep = res if isinstance(res, dict) else {}
