@@ -5,7 +5,7 @@ import os
 import tempfile
 import time
 from datetime import datetime, timezone
-from pathlib import Path
+from ml.sachet_batch import directory
 
 import httpx
 
@@ -111,7 +111,7 @@ def main():
     mode.add_argument("--every-minutes", type=int, choices=(60, 120, 180))
     parser.add_argument("--limit", type=int, choices=range(1, 11), default=5)
     args = parser.parse_args()
-    folder = Path.home() / "RakshaPath-Pilot" / "sachet-monitor"
+    folder = directory()
     if args.status:
         show(folder)
         return

@@ -169,6 +169,27 @@ def official_alerts():
     return _sachet_snapshot()
 
 
+def _sachet_batch(health=False):
+    try:
+        from ml.sachet_batch import snapshot
+    except ImportError:
+        return dict(status="unavailable", reason="BATCH_MODULE_MISSING", preview_only=True,
+                    verified=False, active_alerts=None, dispatch_allowed=False, nh107="UNKNOWN")
+    return snapshot(health)
+
+
+@router.get("/official-alerts/batch")
+def official_batch():
+    """Historical samples only. Time labels reflect the recorded check."""
+    return _sachet_batch()
+
+
+@router.get("/official-alerts/batch/health")
+def official_batch_health():
+    """Checks the stored batch, not network connectivity or worker liveness."""
+    return _sachet_batch(health=True)
+
+
 router.include_router(pilot_router)
 
 preview = FastAPI(title="RakshaPath local rainfall research")
