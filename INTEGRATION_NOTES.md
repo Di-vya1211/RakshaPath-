@@ -40,11 +40,12 @@
   - Immediately reset to `label_verified: 0` so all 3 `TEST` rows in `ml_feedback_samples` are excluded from training data.
 - **CORS verified live:** `https://rakshapath-divya.vercel.app` → `200`, `http://localhost:5173` → `200`, `https://evil.example` → `400`.
 - **Remaining pending items:**
-  1. DB-level verification expiry (`expires_at` + auto-expiry to `UNKNOWN`).
-  2. `edge_id`-to-NH107 `segment_id` mapping.
-  3. Traveller enrolment with consent/retention, `SAFE`/`NEED_HELP`/`NO_RESPONSE`, and unacknowledged dashboard API.
-  4. Real non-demo staff accounts before switching `RAKSHAPATH_ENV` to `production`.
-  5. Review & merge PR #6 into `develop` (do not merge until reviewed).
+  1. **Traveller enrolment** (explicit consent, retention purge policy, and enrolment API/table) — **PENDING**.
+  2. **Not Reached (`NO_RESPONSE`) automation** (server-side check-in timeout/escalation job and unacknowledged dashboard API) — **PENDING** *(clients are rejected with `422` if they send `NO_RESPONSE`)*.
+  3. **Rescue assignment** (connecting `NEED_HELP` / `NO_RESPONSE` / `SOS` alerts to human-approved rescue assignment; auto-dispatch remains disabled) — **PENDING**.
+  4. `edge_id`-to-NH107 `segment_id` mapping (kept separate from `road_segment_status_*`).
+  5. Real non-demo staff accounts (including active `rudraprayag` `district_officer`) before switching `RAKSHAPATH_ENV` to `production`.
+  6. Review & merge PR #8 into `develop` (PR #8 supersedes PR #6 and PR #7).
 
 ---
 
