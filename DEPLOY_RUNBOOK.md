@@ -110,4 +110,9 @@ Required **before** deploying PR #8 (otherwise NH107 `rudraprayag` reports and `
 ## 6. Rollback Plan
 - **Application rollback (fastest, zero data loss):** Redeploy the previous known-good commit (`2bc1e1deaa95d5f6094c68b163abdd6f0897e2bd`). All 4 migrations are additive and compatible with `2bc1e1d`.
 - **Final Authority quick revert:** Set `FINAL_AUTHORITY_ROLE=admin` in host env vars and restart (no code change or DB change required).
-- **Database rollback (only if strictly needed):** Promote/restore `main` from the backup branch created in Step 1 (`backup-pre-pr8-*`).
+- **Database rollback (only if strictly needed):** Restore `main` from the backup branch created in Step 1 (`backup-pre-pr8-*`) while preserving the pre-restore state under a separate branch:
+  ```powershell
+  neon branches restore main <backup-branch-name-or-id> `
+    --project-id icy-dust-79810636 `
+    --preserve-under-name main-before-restore-$(Get-Date -Format 'yyyyMMdd-HHmm')
+  ```
