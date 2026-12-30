@@ -57,6 +57,15 @@ test('buildFieldReportFormData omits unknown water_depth_cm, preserves 0, and at
   assert.throws(() => buildFieldReportFormData({ lat: null, lon: 79.02 }), /location/i);
 });
 
+test('buildFieldReportFormData preserves explicit client_report_id across retries', () => {
+  const { form, clientReportId } = buildFieldReportFormData(
+    { client_report_id: 'REP-RETRY-123', lat: 30.65, lon: 79.02 },
+    {}
+  );
+  assert.equal(clientReportId, 'REP-RETRY-123');
+  assert.equal(form.get('client_report_id'), 'REP-RETRY-123');
+});
+
 test('extractBackendReportId rejects missing IDs', () => {
   assert.equal(extractBackendReportId({ success: true, report: { id: 'FREP-99' } }), 'FREP-99');
   assert.equal(extractBackendReportId({ success: true, report: {} }), null);

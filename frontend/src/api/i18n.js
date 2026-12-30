@@ -277,6 +277,7 @@ const TRANSLATIONS = {
     timeline_close: 'Hide',
     timeline_only_own_note: 'Only your own reports are shown here.',
     timeline_sign_in_prompt: 'Sign in to view your submitted reports and track their progress.',
+    server_waking_up: 'Server is waking up (may take 30–50 seconds). Please wait — do not resubmit.',
   },
   hi: {
     nav_home: 'होम',
@@ -543,6 +544,7 @@ const TRANSLATIONS = {
     timeline_close: 'छुपाएँ',
     timeline_only_own_note: 'यहाँ केवल आपकी अपनी रिपोर्ट दिखाई जाती हैं।',
     timeline_sign_in_prompt: 'अपनी भेजी गई रिपोर्ट देखने और ट्रैक करने के लिए साइन इन करें।',
+    server_waking_up: 'सर्वर जाग रहा है (30–50 सेकंड लग सकते हैं)। कृपया प्रतीक्षा करें — दोबारा न भेजें।',
   },
   bn: {
     nav_home: 'হোম',

@@ -15,9 +15,10 @@ test('dev default keeps localhost backend and relative Vite proxy paths for ML s
   assert.equal(cfg.corridorBasePath, '/api/ml/corridor');
 });
 
-test('production build preserves Railway default backend so Vercel does not break', () => {
+test('production build preserves Render default backend so Vercel does not break', () => {
   const cfg = resolveApiConfig({ PROD: true });
   assert.equal(cfg.apiBaseUrl, DEFAULT_PROD_BACKEND_URL);
+  assert.equal(cfg.apiBaseUrl, 'https://rakshapath-backend-l6ka.onrender.com');
   assert.equal(cfg.rainfallEndpoint, '/api/ml/rainfall');
   assert.equal(cfg.corridorBasePath, '/api/ml/corridor');
 });

@@ -63,7 +63,10 @@ export default function MyReportsView({
   const [voiceBlob, setVoiceBlob] = useState(null);
   const [isRecording, setIsRecording] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [serverWaking, setServerWaking] = useState(false);
+  const [timelineWaking, setTimelineWaking] = useState(false);
   const [feedback, setFeedback] = useState(null);
+  const draftClientReportIdRef = useRef(null);
   const [reports, setReports] = useState([]);
   const [offlineQueue, setOfflineQueue] = useState(() => api.getOfflineFieldReports());
   const [syncingQueue, setSyncingQueue] = useState(false);
@@ -163,7 +166,12 @@ export default function MyReportsView({
     setTimelineError(null);
     setActiveTimeline(null);
     try {
-      const raw = await api.getReportTimeline(cleanId, { signal: controller.signal });
+      const raw = await api.getReportTimeline(cleanId, {
+        signal: controller.signal,
+        onSlowRequest: (slow) => {
+          if (!controller.signal.aborted) setTimelineWaking(slow);
+        },
+      });
       if (controller.signal.aborted) return;
       const sanitized = sanitizeCitizenTimeline(raw);
       if (!sanitized) {
@@ -176,7 +184,10 @@ export default function MyReportsView({
       const kind = classifyTimelineError(err);
       if (kind !== 'aborted') setTimelineError(kind);
     } finally {
-      if (!controller.signal.aborted) setTimelineLoading(false);
+      if (!controller.signal.aborted) {
+        setTimelineLoading(false);
+        setTimelineWaking(false);
+      }
     }
   };
   const loadReports = async () => {
@@ -307,7 +318,12 @@ export default function MyReportsView({
         landmarkText.trim() ? `Location/Landmark: ${landmarkText.trim()}` : '',
         notes.trim() || `${hazardLabel} (${roadCondition.replace(/_/g, ' ')})${areaLabel ? ` in ${areaLabel}` : ''}`,
       ].filter(Boolean);
+      // Reuse the same client_report_id on retry so Render slow responses never create duplicates.
+      if (!draftClientReportIdRef.current) {
+        draftClientReportIdRef.current = `REP-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      }
       const payloadObj = {
+        client_report_id: draftClientReportIdRef.current,
         region_id: currentCityId || undefined,
         report_type: 'citizen_observation',
         hazard_type: hazardType,
@@ -331,7 +347,9 @@ export default function MyReportsView({
         }
         await routeReport(payloadObj, photoFile, voiceBlob);
       } else {
-        const res = await api.submitFieldReport(payloadObj, photoFile, voiceBlob);
+        const res = await api.submitFieldReport(payloadObj, photoFile, voiceBlob, {
+          onSlowRequest: (slow) => setServerWaking(slow),
+        });
         setOfflineQueue(api.getOfflineFieldReports());
         const backendId = extractBackendReportId(res);
         if (!backendId) {
@@ -356,7 +374,8 @@ export default function MyReportsView({
           text: `Report saved on backend (ID: ${backendId}). Status: pending verification.`,
         });
       }
-      // Reset form on success to prevent duplicate submissions
+      // Reset form and idempotency key on confirmed success to prevent duplicate submissions
+      draftClientReportIdRef.current = null;
       setNotes('');
       setLandmarkText('');
       setPhotoFile(null);
@@ -368,6 +387,7 @@ export default function MyReportsView({
       setFeedback({ ok: false, text: err.message || 'Could not submit report.' });
     } finally {
       setSubmitting(false);
+      setServerWaking(false);
     }
   };
 
@@ -435,6 +455,13 @@ export default function MyReportsView({
                 : lang === 'hi' ? 'DEMO अभ्यास (बैकएंड पर नहीं जाएगा)' : 'DEMO PRACTICE (not sent to backend)'}
             </span>
           </div>
+
+          {serverWaking && (
+            <div role="status" className="p-3 rounded-2xl text-xs font-semibold flex items-center gap-2 border bg-amber-50 border-amber-300 text-amber-950">
+              <RefreshCw className="w-4 h-4 shrink-0 animate-spin text-amber-700" />
+              <span>{t(lang, 'server_waking_up')}</span>
+            </div>
+          )}
 
           {feedback && (
             <div
@@ -681,7 +708,9 @@ export default function MyReportsView({
                 </button>
               </div>
               {timelineLoading && (
-                <p role="status" className="text-[#737373]">{t(lang, 'timeline_loading')}</p>
+                <p role="status" className="text-[#737373]">
+                  {timelineWaking ? t(lang, 'server_waking_up') : t(lang, 'timeline_loading')}
+                </p>
               )}
               {timelineError && (
                 <div role="alert" className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-800 font-semibold">

@@ -3,14 +3,14 @@
  *
  * Preserves existing default behavior:
  * - Backend API (`VITE_API_BASE_URL`): uses explicit env value when set;
- *   otherwise keeps Railway in production builds (so Vercel deployments do not break)
+ *   otherwise uses Render in production builds (so Vercel deployments stay working)
  *   and http://localhost:8000 in local development.
  * - Rainfall ML (`VITE_RAINFALL_API_BASE_URL`): defaults to '' (uses Vite proxy /api/ml -> 8014).
  * - NH107 Corridor (`VITE_CORRIDOR_API_BASE_URL`): defaults to '' (uses Vite proxy /api/ml/corridor -> 8030).
  */
 
 export const DEFAULT_LOCAL_BACKEND_URL = 'http://localhost:8000';
-export const DEFAULT_PROD_BACKEND_URL = 'https://rakshapath-backend-production.up.railway.app';
+export const DEFAULT_PROD_BACKEND_URL = 'https://rakshapath-backend-l6ka.onrender.com';
 
 function normalizeBaseUrl(raw) {
   if (typeof raw !== 'string') return '';

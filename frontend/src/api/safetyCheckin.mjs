@@ -97,10 +97,14 @@ export function removeQueuedCheckin(clientEventId, storage = null) {
  */
 export async function submitSafetyCheckin(
   record,
-  { apiBase = API_BASE_URL, fetchImpl = globalThis.fetch, signal } = {}
+  { apiBase = API_BASE_URL, fetchImpl = globalThis.fetch, signal, onSlowRequest, timeoutMs = 60000 } = {}
 ) {
   if (!record || !record.client_event_id || !record.recorded_at) {
     return { ok: false, error: 'invalid_record' };
+  }
+  let slowTimer = null;
+  if (typeof onSlowRequest === 'function') {
+    slowTimer = setTimeout(() => onSlowRequest(true), 4000);
   }
   try {
     const res = await fetchImpl(`${apiBase}/api/v1/mountain/checkin`, {
@@ -115,7 +119,7 @@ export async function submitSafetyCheckin(
         recorded_at: record.recorded_at,
         client_event_id: record.client_event_id,
       }),
-      signal: signal || (typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined),
+      signal: signal || (typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined),
     });
     if (!res.ok) {
       return { ok: false, error: res.status >= 500 ? 'server_error' : 'request_failed', status: res.status };
@@ -138,6 +142,9 @@ export async function submitSafetyCheckin(
       return { ok: false, error: 'aborted' };
     }
     return { ok: false, error: 'network_error' };
+  } finally {
+    if (slowTimer) clearTimeout(slowTimer);
+    if (typeof onSlowRequest === 'function') onSlowRequest(false);
   }
 }
 

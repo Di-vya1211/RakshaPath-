@@ -22,6 +22,7 @@ import { t } from '../api/i18n';
 export default function SafetyCheckinCard({ lang = 'en' }) {
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [serverWaking, setServerWaking] = useState(false);
   const [retryingId, setRetryingId] = useState(null);
   const [lastResult, setLastResult] = useState(null); // { kind: 'received' | 'queued' | 'need_help_hint', safetyStatus, checkinId?, recordedAt }
   const [queue, setQueue] = useState(() => loadCheckinQueue());
@@ -52,7 +53,10 @@ export default function SafetyCheckinCard({ lang = 'en' }) {
       recordedAt,
     });
 
-    const res = await submitSafetyCheckin(record);
+    const res = await submitSafetyCheckin(record, {
+      onSlowRequest: (slow) => setServerWaking(slow),
+    });
+    setServerWaking(false);
     if (res.ok) {
       setLastResult({
         kind: 'received',
@@ -176,6 +180,13 @@ export default function SafetyCheckinCard({ lang = 'en' }) {
           <PhoneCall className="w-3.5 h-3.5" />
           <span>{t(lang, 'checkin_call_112')}</span>
         </a>
+      )}
+
+      {serverWaking && (
+        <div role="status" className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 font-semibold flex items-center gap-2">
+          <RefreshCw className="w-3.5 h-3.5 shrink-0 animate-spin text-amber-700" />
+          <span>{t(lang, 'server_waking_up')}</span>
+        </div>
       )}
 
       {lastResult?.kind === 'received' && (

@@ -74,21 +74,34 @@ function authHeaders(extra = {}) {
   return headers;
 }
 
+const RENDER_TIMEOUT_MS = 60000;
+const WAKEUP_THRESHOLD_MS = 4000;
+
 async function apiFetch(path, options = {}, timeoutMs = 5000) {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers: authHeaders(options.headers || {}),
-    signal: options.signal || AbortSignal.timeout(timeoutMs),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error(data.detail || `HTTP ${res.status}`);
-    err.status = res.status;
-    err.data = data;
-    throw err;
+  const { onSlowRequest, ...fetchOptions } = options || {};
+  let slowTimer = null;
+  if (typeof onSlowRequest === 'function') {
+    slowTimer = setTimeout(() => onSlowRequest(true), WAKEUP_THRESHOLD_MS);
   }
-  isBackendAvailable = true;
-  return data;
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      ...fetchOptions,
+      headers: authHeaders(fetchOptions.headers || {}),
+      signal: fetchOptions.signal || AbortSignal.timeout(timeoutMs),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.detail || `HTTP ${res.status}`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    isBackendAvailable = true;
+    return data;
+  } finally {
+    if (slowTimer) clearTimeout(slowTimer);
+    if (typeof onSlowRequest === 'function') onSlowRequest(false);
+  }
 }
 
 // Local fallback stores for standalone edge mode
@@ -519,7 +532,7 @@ export const api = {
     return item;
   },
 
-  submitFieldReport: async (reportPayload, photoFile = null, voiceBlob = null) => {
+  submitFieldReport: async (reportPayload, photoFile = null, voiceBlob = null, opts = {}) => {
     const sessionUser = api.getSession()?.user || null;
     const { form, clientReportId } = buildFieldReportFormData(reportPayload, {
       sessionUser,
@@ -527,7 +540,11 @@ export const api = {
       voiceBlob,
     });
 
-    const res = await apiFetch('/reports/field', { method: 'POST', body: form }, 8000);
+    const res = await apiFetch(
+      '/reports/field',
+      { method: 'POST', body: form, onSlowRequest: opts?.onSlowRequest },
+      RENDER_TIMEOUT_MS
+    );
     const reportId = extractBackendReportId(res);
     if (!res?.success || !reportId) {
       throw new Error(
@@ -659,13 +676,13 @@ export const api = {
     });
   },
 
-  getReportTimeline: async (reportId, { signal } = {}) => {
+  getReportTimeline: async (reportId, { signal, onSlowRequest } = {}) => {
     const cleanId = String(reportId || '').trim();
     if (!cleanId) throw Object.assign(new Error('Report ID is required'), { status: 400 });
     return await apiFetch(
       `/api/v1/workflow/reports/${encodeURIComponent(cleanId)}/timeline`,
-      { method: 'GET', signal },
-      8000
+      { method: 'GET', signal, onSlowRequest },
+      RENDER_TIMEOUT_MS
     );
   },
 
