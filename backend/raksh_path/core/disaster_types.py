@@ -474,8 +474,9 @@ def suggest_hazard_from_signals(
             scores["cyclone"] += 0.45
             reasons.append(f"Strong winds ({wind_kph:.0f} km/h)")
 
-    if river_obs:
-        sources_used.append("Open-Meteo GloFAS River Discharge")
+    # Forecast grid cells are not verified local gauge readings.
+    if river_obs and river_obs.get("source_id") != "open_meteo_flood":
+        sources_used.append("River discharge")
         discharge = float(river_obs.get("discharge_cumecs") or 0.0)
         if discharge >= 800.0:
             scores["flood"] += 0.50

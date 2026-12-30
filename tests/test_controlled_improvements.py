@@ -54,6 +54,7 @@ def test_report_verification_checks_duplicate_and_location():
         lat=26.8468,
         lon=80.9463,
         created_ts=now_iso,
+        data_origin="test",
     )
     assert checks_dup["is_potential_duplicate"] is True
 
