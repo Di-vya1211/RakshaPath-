@@ -659,6 +659,16 @@ export const api = {
     });
   },
 
+  getReportTimeline: async (reportId, { signal } = {}) => {
+    const cleanId = String(reportId || '').trim();
+    if (!cleanId) throw Object.assign(new Error('Report ID is required'), { status: 400 });
+    return await apiFetch(
+      `/api/v1/workflow/reports/${encodeURIComponent(cleanId)}/timeline`,
+      { method: 'GET', signal },
+      8000
+    );
+  },
+
   // ----------------- SENSORS, ALERTS, NATIONAL & SOS -----------------
 
   getSensors: async (regionId = null) => {

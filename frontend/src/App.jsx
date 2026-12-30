@@ -1009,6 +1009,7 @@ export default function App() {
       {/* 5. My Reports Page */}
       {!isOpsRestricted && activeView === 'reports' && (
         <MyReportsView onSelectCity={handleSelectCity}
+          currentUser={currentUser}
           lang={lang}
           currentCityId={currentCityId}
           selectedState={selectedState}

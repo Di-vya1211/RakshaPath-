@@ -25,6 +25,13 @@ import {
   formatWaterDepthDisplay,
   extractBackendReportId,
 } from '../api/reportPayload.mjs';
+import {
+  classifyTimelineError,
+  getRoleLabel,
+  getStageLabel,
+  isOwnReport,
+  sanitizeCitizenTimeline,
+} from '../api/reportTimeline.mjs';
 
 /**
  * Citizen & Field Report Center (#/reports)
@@ -34,6 +41,7 @@ import {
  */
 export default function MyReportsView({
   onSelectCity,
+  currentUser = null,
   lang = 'en',
   currentCityId = null,
   selectedState = '',
@@ -103,9 +111,74 @@ export default function MyReportsView({
   };
   const [lookup,setLookup]=useState(()=>new URLSearchParams(location.search).get('report')||'');
   const [notice,setNotice]=useState('');
+  const [ownIds, setOwnIds] = useState(() => new Set());
+  const [activeTimeline, setActiveTimeline] = useState(null);
+  const [timelineLoading, setTimelineLoading] = useState(false);
+  const [timelineError, setTimelineError] = useState(null);
+  const timelineAbortRef = useRef(null);
   const requestNumber=useRef(0);
-  const combined=[...tracked.map(displayRow),...reports.filter(r=>!tracked.some(c=>c.id===r.id))]
+  const viewerUserId = currentUser?.user_id || api.getSession()?.user?.user_id || null;
+  const visibleReports = officialLogin
+    ? reports.filter((r) => isOwnReport(r, viewerUserId, ownIds))
+    : reports;
+  const combined=[...tracked.map(displayRow),...visibleReports.filter(r=>!tracked.some(c=>c.id===r.id))]
     .filter(r=>!lookup.trim()||String(r.id).toLowerCase().includes(lookup.trim().toLowerCase()));
+
+  useEffect(() => () => {
+    if (timelineAbortRef.current) timelineAbortRef.current.abort();
+  }, []);
+
+  const timelineErrorText = (code) => {
+    const map = {
+      unauthorized: 'timeline_err_401',
+      forbidden: 'timeline_err_403',
+      not_found: 'timeline_err_404',
+      server_error: 'timeline_err_server',
+      invalid_payload: 'timeline_err_invalid',
+      disabled: 'timeline_err_disabled',
+    };
+    return t(lang, map[code] || 'timeline_err_network');
+  };
+
+  const handleTrackTimeline = async (reportId) => {
+    const cleanId = String(reportId || '').trim();
+    if (!cleanId) return;
+    if (timelineAbortRef.current) {
+      timelineAbortRef.current.abort();
+      timelineAbortRef.current = null;
+    }
+    if (!officialLogin) {
+      setActiveTimeline(null);
+      setTimelineError('disabled');
+      return;
+    }
+    if (!viewerUserId) {
+      setActiveTimeline(null);
+      setTimelineError('unauthorized');
+      return;
+    }
+    const controller = new AbortController();
+    timelineAbortRef.current = controller;
+    setTimelineLoading(true);
+    setTimelineError(null);
+    setActiveTimeline(null);
+    try {
+      const raw = await api.getReportTimeline(cleanId, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      const sanitized = sanitizeCitizenTimeline(raw);
+      if (!sanitized) {
+        setTimelineError('invalid_payload');
+      } else {
+        setActiveTimeline(sanitized);
+      }
+    } catch (err) {
+      if (controller.signal.aborted || err?.name === 'AbortError') return;
+      const kind = classifyTimelineError(err);
+      if (kind !== 'aborted') setTimelineError(kind);
+    } finally {
+      if (!controller.signal.aborted) setTimelineLoading(false);
+    }
+  };
   const loadReports = async () => {
     refreshQueue();
     const number=++requestNumber.current;
@@ -272,6 +345,11 @@ export default function MyReportsView({
           verification_status: res.report?.verification_status || 'pending',
           created_at: res.report?.created_at || payloadObj.reported_at,
         };
+        setOwnIds((prev) => {
+          const next = new Set(prev);
+          next.add(backendId);
+          return next;
+        });
         setReports((prev) => [createdRep, ...prev.filter((x) => x.id !== createdRep.id)]);
         setFeedback({
           ok: true,
@@ -561,12 +639,86 @@ export default function MyReportsView({
             </label>
             <div className="flex gap-2">
               <input aria-label="Find report ID" className="border p-2 rounded-xl flex-1 min-w-0" placeholder="Find report ID" value={lookup} onChange={e=>setLookup(e.target.value)}/>
-              {lookup&&<button className="underline" onClick={()=>setLookup('')}>Show all</button>}
+              {officialLogin && lookup.trim() && (
+                <button
+                  type="button"
+                  disabled={timelineLoading}
+                  onClick={() => handleTrackTimeline(lookup.trim())}
+                  className="px-3 py-2 rounded-xl raksha-btn-primary text-xs font-bold shrink-0 disabled:opacity-50"
+                >
+                  {t(lang, 'timeline_track_btn')}
+                </button>
+              )}
+              {lookup&&<button type="button" className="underline text-xs" onClick={()=>setLookup('')}>Show all</button>}
             </div>
-            <p className="text-xs">Tracked reports across cities and community reports from {selectedDistrict}.</p>
+            <p className="text-xs">
+              {officialLogin
+                ? (viewerUserId ? t(lang, 'timeline_only_own_note') : t(lang, 'timeline_sign_in_prompt'))
+                : `Tracked reports across cities and community reports${selectedDistrict ? ` from ${selectedDistrict}` : ''}.`}
+            </p>
             {notice&&<p role="status">{notice}</p>}
             {destination==='error'&&<p>Team lookup failed. Refresh to check access.</p>}
           </div>
+
+          {(timelineLoading || timelineError || activeTimeline) && (
+            <section className="raksha-card p-4 border border-orange-200 bg-[#FFF9F5] space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-bold text-sm text-[#202124]">
+                  {t(lang, 'timeline_heading')}
+                  {activeTimeline ? ` · ${activeTimeline.reportId}` : ''}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (timelineAbortRef.current) timelineAbortRef.current.abort();
+                    setActiveTimeline(null);
+                    setTimelineError(null);
+                    setTimelineLoading(false);
+                  }}
+                  className="text-[11px] font-bold underline text-[#737373]"
+                >
+                  {t(lang, 'timeline_close')}
+                </button>
+              </div>
+              {timelineLoading && (
+                <p role="status" className="text-[#737373]">{t(lang, 'timeline_loading')}</p>
+              )}
+              {timelineError && (
+                <div role="alert" className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-800 font-semibold">
+                  {timelineErrorText(timelineError)}
+                </div>
+              )}
+              {activeTimeline && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap gap-3 text-[#202124]">
+                    <span>
+                      {t(lang, 'timeline_current_stage')}: <b>{getStageLabel(activeTimeline.currentStage, lang)}</b>
+                    </span>
+                    <span>
+                      {t(lang, 'timeline_next_role')}: <b>{getRoleLabel(activeTimeline.nextOwnerRole, lang)}</b>
+                    </span>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold text-[#737373]">{t(lang, 'timeline_history_label')}</div>
+                    {activeTimeline.history.length === 0 ? (
+                      <div className="text-[11px] text-[#737373]">{t(lang, 'timeline_no_history')}</div>
+                    ) : (
+                      <ol className="space-y-1 border-l-2 border-orange-200 pl-3">
+                        {activeTimeline.history.map((h, i) => (
+                          <li key={`${h.toStatus}-${i}`} className="text-[11px] text-[#202124]">
+                            <b>{getStageLabel(h.toStatus, lang)}</b>
+                            {h.actorRole ? ` · ${getRoleLabel(h.actorRole, lang)}` : ''}
+                            {h.at ? ` · ${new Date(h.at).toLocaleString(lang === 'hi' ? 'hi-IN' : 'en-IN')}` : ''}
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-[#737373]">{t(lang, 'timeline_privacy_note')}</p>
+                </div>
+              )}
+            </section>
+          )}
           <div className="flex items-center justify-between">
             <h2 className="font-display text-base font-extrabold text-[#202124]">
               Recent Community &amp; Field Reports
@@ -702,6 +854,15 @@ export default function MyReportsView({
                       <span>
                         {lang === 'hi' ? 'पानी:' : 'Water:'} {formatWaterDepthDisplay(r.water_depth_cm, lang)}
                       </span>
+                      {officialLogin && r.id && !/^FREP-/i.test(String(r.id)) && (
+                        <button
+                          type="button"
+                          onClick={() => handleTrackTimeline(r.id)}
+                          className="ml-auto px-2.5 py-1 rounded-lg bg-[#FCE9DD] text-[#9A3412] font-bold text-[11px] hover:bg-[#F6B17A]/50"
+                        >
+                          {t(lang, 'timeline_track_btn')}
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
