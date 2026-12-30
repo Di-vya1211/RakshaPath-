@@ -337,6 +337,30 @@ class OpenMeteoFloodAdapter(DataSourceAdapter):
         return state
 
 
+def _official_probe_time(payload, source_id, sync):
+    """Check timing only. This does not authenticate an agency or locate an alert."""
+    from raksh_path.core.hazard_schema import FRESHNESS_LIMITS_SECONDS, DEFAULT_FRESHNESS_LIMIT_SEC
+
+    def parse(value):
+        if not isinstance(value, str):
+            raise ValueError
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.utcoffset() is None:
+            raise ValueError
+        return dt.astimezone(timezone.utc)
+
+    if not isinstance(payload, dict):
+        raise ValueError
+    issued, now = parse(payload.get("timestamp")), parse(sync)
+    key = {"imd_radar": "imd_weather", "cwc_gauge": "cwc_river"}.get(source_id, source_id)
+    ttl = FRESHNESS_LIMITS_SECONDS.get(key, DEFAULT_FRESHNESS_LIMIT_SEC)
+    if not 0 <= (now - issued).total_seconds() < ttl:
+        raise ValueError
+    if "expires_at" in payload and parse(payload["expires_at"]) <= now:
+        raise ValueError
+    return issued.isoformat()
+
+
 class ConfiguredOfficialAdapter(DataSourceAdapter):
     """
     Generic credential-gated adapter for official national/satellite feeds
@@ -384,6 +408,8 @@ class ConfiguredOfficialAdapter(DataSourceAdapter):
 
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         try:
+            if httpx.URL(endpoint).scheme != "https":
+                raise ValueError
             async with httpx.AsyncClient(timeout=5.0) as client:
                 resp = await client.get(
                     endpoint,
@@ -391,45 +417,23 @@ class ConfiguredOfficialAdapter(DataSourceAdapter):
                     headers=headers,
                 )
                 resp.raise_for_status()
-                payload = resp.json()
-
-            src_ts = str(payload.get("timestamp") or synced_at)
-            obs = {
-                "sensor_id": f"EXT-{self.source_id.upper()}-{region_id.upper()}",
-                "source_id": self.source_id,
-                "region_id": region_id,
-                "water_level_m": payload.get("water_level_m"),
-                "discharge_cumecs": payload.get("discharge_cumecs"),
-                "rainfall_mm_h": payload.get("rainfall_mm_h"),
-                "source_timestamp": src_ts,
-                "synced_at": synced_at,
-                "quality_flag": "ok",
-                "is_synthetic": False,
-                "raw": payload,
-            }
-            save_sensor_observation(obs)
-            res = AdapterFetchResult(
-                source_id=self.source_id,
-                source_name=self.source_name,
-                category=self.category,
-                status="connected",
-                source_timestamp=src_ts,
-                last_sync_at=synced_at,
-                observations=[obs],
-                requires_credentials=True,
-                is_live_verified=True,
-            )
-        except Exception as exc:
-            res = AdapterFetchResult(
-                source_id=self.source_id,
-                source_name=self.source_name,
-                category=self.category,
-                status="unavailable",
-                last_sync_at=synced_at,
-                requires_credentials=True,
-                is_live_verified=False,
-                error=f"Official endpoint unreachable: {exc}",
-            )
+                synced_at = _now_iso()
+                if resp.content.lstrip().startswith(b"<"):
+                    raise ValueError
+                src_ts = _official_probe_time(resp.json(), self.source_id, synced_at)
+            # Generic JSON cannot establish provenance, alert lifecycle or area.
+            # Keep all observations out of storage and hazard scoring.
+            status = "degraded"
+            error = "Feed reachable. Source-specific verification pending."
+        except httpx.HTTPError:
+            status, src_ts, error = "unavailable", None, "Official feed request failed."
+        except (ValueError, TypeError, OverflowError, httpx.InvalidURL):
+            status, src_ts, error = "unavailable", None, "Unsupported feed, URL or invalid time."
+        res = AdapterFetchResult(
+            source_id=self.source_id, source_name=self.source_name, category=self.category,
+            status=status, source_timestamp=src_ts, last_sync_at=synced_at,
+            requires_credentials=True, is_live_verified=False, error=error,
+        )
         self.last_result = res
         return res
 

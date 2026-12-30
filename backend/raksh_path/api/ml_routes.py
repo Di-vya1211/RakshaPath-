@@ -123,6 +123,73 @@ async def coastal(p: Point):
     return await _region("coastal", p)
 
 
+def _sachet_snapshot():
+    from pathlib import Path
+    from xml.etree.ElementTree import ParseError
+
+    now = datetime.now(timezone.utc)
+    result = dict(source="NDMA Sachet", mode="cached_single_sample", checked_at=now.isoformat(),
+                  preview_only=True, verified=False, nh107="UNKNOWN", dispatch_allowed=False,
+                  live_monitoring=False, active_alerts=None)
+    try:
+        # The standalone rainfall kit can run without the offline review modules.
+        from ml import sachet_review as sachet
+    except ImportError:
+        return dict(result, status="unavailable", reason="REVIEW_MODULE_MISSING")
+    try:
+        folder = Path.home() / "RakshaPath-Pilot" / "sachet-preview"
+        root = sachet.sample(folder)
+        if sachet.field(root, "scope") != "Public" or sachet.field(root, "status") != "Actual":
+            return dict(result, status="withheld", reason="NON_PUBLIC_OR_NON_ACTUAL")
+        review = sachet.review(root, now, folder)
+        if review["reason"] in ("MISSING_METADATA", "UNSUPPORTED", "NO_INFO"):
+            return dict(result, status="withheld", reason=review["reason"])
+        rows = review.get("update_preview_only", review["blocks"])
+        return dict(result, status="preview", reason=review["reason"],
+                    message_type=review["message_type"], reference_check=review.get("reference_check"),
+                    time_windows=sorted({row["time_window"] for row in rows}),
+                    sample_details=rows)
+    except FileNotFoundError:
+        return dict(result, status="unavailable", reason="CACHE_MISSING")
+    except (OSError, ParseError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        return dict(result, status="unavailable", reason="CACHE_UNREADABLE")
+
+
+@router.get("/official-alerts/health")
+def official_alerts_health():
+    """Local sample readability only. Does not test provider connectivity."""
+    snapshot = _sachet_snapshot()
+    snapshot.pop("sample_details", None)
+    return snapshot
+
+
+@router.get("/official-alerts")
+def official_alerts():
+    """Review a cached sample, including expired records. Live coverage is unknown."""
+    return _sachet_snapshot()
+
+
+def _sachet_batch(health=False):
+    try:
+        from ml.sachet_batch import snapshot
+    except ImportError:
+        return dict(status="unavailable", reason="BATCH_MODULE_MISSING", preview_only=True,
+                    verified=False, active_alerts=None, dispatch_allowed=False, nh107="UNKNOWN")
+    return snapshot(health)
+
+
+@router.get("/official-alerts/batch")
+def official_batch():
+    """Historical samples only. Time labels reflect the recorded check."""
+    return _sachet_batch()
+
+
+@router.get("/official-alerts/batch/health")
+def official_batch_health():
+    """Checks the stored batch, not network connectivity or worker liveness."""
+    return _sachet_batch(health=True)
+
+
 router.include_router(pilot_router)
 
 preview = FastAPI(title="RakshaPath local rainfall research")
