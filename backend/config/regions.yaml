@@ -409,43 +409,6 @@ regions:
         lat: 26.8505
         lon: 80.9490
 
-  agra:
-    id: "agra"
-    name: "Agra"
-    state: "Uttar Pradesh"
-    center:
-      lat: 27.1767
-      lon: 78.0081
-    bbox:
-      min_lat: 27.1200
-      max_lat: 27.2300
-      min_lon: 77.9400
-      max_lon: 78.0800
-    rivers:
-      - name: "Yamuna River"
-        base_level_m: 149.0
-        warning_level_m: 151.4
-        danger_level_m: 152.4
-    terrain:
-      min_elevation_m: 148.0
-      max_elevation_m: 170.0
-      avg_slope_pct: 1.3
-    hospitals:
-      - id: "H-SNMC-AGRA"
-        name: "SN Medical College & District Emergency Hospital"
-        lat: 27.1820
-        lon: 78.0050
-        total_beds: 190
-        trauma_beds: 25
-        icu_beds: 30
-        general_beds: 135
-        specialties: ["trauma", "icu", "general"]
-    fire_stations:
-      - id: "FS-AGRA-HQ"
-        name: "Agra Rakabganj Fire Station"
-        lat: 27.1720
-        lon: 78.0120
-
   varanasi:
     id: "varanasi"
     name: "Varanasi"
@@ -519,6 +482,28 @@ regions:
         name: "Dehradun Gandhi Road Fire HQ"
         lat: 30.3190
         lon: 78.0340
+
+  rudraprayag:
+    id: "rudraprayag"
+    name: "Rudraprayag (NH107 Pilot)"
+    state: "Uttarakhand"
+    routing_graph_available: false
+    corridor: "NH107"
+    center:
+      lat: 30.5902
+      lon: 79.0411
+    bbox:
+      min_lat: 30.52783
+      max_lat: 30.6525762
+      min_lon: 78.996756
+      max_lon: 79.08539
+    rivers: []
+    terrain:
+      min_elevation_m: null
+      max_elevation_m: null
+      avg_slope_pct: null
+    hospitals: []
+    fire_stations: []
 
   agra:
     id: "agra"

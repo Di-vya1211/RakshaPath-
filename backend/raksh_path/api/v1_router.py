@@ -12,13 +12,45 @@ from raksh_path.core.operating_mode import mode_manager
 from raksh_path.core.vehicle_profiles import vehicle_manager
 from raksh_path.core.hazard_schema import normalize_hazard_record
 from raksh_path.core.risk_classifier import build_risk_overlay
-from raksh_path.core.security import get_current_user, get_optional_user, require_roles, require_organization_access
+from raksh_path.core.security import (
+    get_current_user,
+    get_optional_user,
+    require_roles,
+    require_organization_access,
+    hash_password,
+    save_user_record,
+    get_user_record,
+    create_access_token,
+)
 from raksh_path.core.enterprise import (
+    register_organization,
     validate_org_api_key,
+    get_org_api_keys,
+    revoke_api_key,
     get_company_dashboard,
+    add_company_employee,
+    list_company_employees,
+    update_company_employee,
+    remove_company_employee,
     add_company_vehicle,
+    list_company_vehicles,
+    update_company_vehicle,
+    remove_company_vehicle,
     record_delay_evidence,
     issue_org_api_key,
+)
+from raksh_path.core.workflow_engine import (
+    build_13_role_matrix,
+    transition_report_stage,
+    reassign_report,
+    can_view_report_timeline,
+    get_report_timeline,
+    get_workflow_queue_for_role,
+)
+from raksh_path.db.database import (
+    get_notifications_for_user,
+    mark_notification_read,
+    mark_all_notifications_read,
 )
 from raksh_path.integrations.emergency_services import emergency_services
 
@@ -218,6 +250,299 @@ def v1_company_create_key(
     org_id = payload.get("organization_id") or user.get("organization_id") or "ORG-DEMO-LOGISTICS"
     require_organization_access(user, org_id)
     return {"success": True, "key": issue_org_api_key(org_id, payload.get("label") or "default")}
+
+
+@v1_router.get("/company/api-keys")
+def v1_company_list_keys(
+    organization_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(require_roles("company_admin", "admin")),
+):
+    org_id = organization_id or user.get("organization_id") or "ORG-DEMO-LOGISTICS"
+    require_organization_access(user, org_id)
+    return {"success": True, "keys": get_org_api_keys(org_id)}
+
+
+@v1_router.delete("/company/api-keys/{key_id}")
+def v1_company_revoke_key(
+    key_id: str,
+    organization_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(require_roles("company_admin", "admin")),
+):
+    org_id = organization_id or user.get("organization_id") or "ORG-DEMO-LOGISTICS"
+    require_organization_access(user, org_id)
+    if not revoke_api_key(org_id, key_id):
+        raise HTTPException(status_code=404, detail="API key not found")
+    return {"success": True, "revoked": True, "key_id": key_id}
+
+
+@v1_router.post("/company/register", status_code=201)
+def v1_company_register(payload: Dict[str, Any]):
+    admin_user_id = str(payload.get("admin_user_id") or "").strip()
+    admin_password = str(payload.get("admin_password") or "")
+    admin_name = str(payload.get("admin_name") or admin_user_id or "Company Admin").strip()
+    if not admin_user_id or len(admin_password) < 8:
+        raise HTTPException(status_code=422, detail="admin_user_id and admin_password (>=8 chars) are required.")
+    if get_user_record(admin_user_id):
+        raise HTTPException(status_code=409, detail="admin_user_id is already taken.")
+    try:
+        org = register_organization(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    org_id = org["organization_id"]
+    admin_rec = {
+        "user_id": admin_user_id,
+        "display_name": admin_name,
+        "roles": ["company_admin"],
+        "organization_id": org_id,
+        "status": "active",
+        "is_demo": False,
+        "id_verification_status": "verified",
+        "password_hash": hash_password(admin_password),
+    }
+    save_user_record(admin_rec)
+    token, claims = create_access_token(
+        user_id=admin_user_id,
+        role="company_admin",
+        roles=["company_admin"],
+        display_name=admin_name,
+        organization_id=org_id,
+        is_demo=False,
+    )
+    return {
+        "success": True,
+        "organization": org,
+        "access_token": token,
+        "admin": {
+            "user_id": admin_user_id,
+            "role": "company_admin",
+            "organization_id": org_id,
+            "display_name": admin_name,
+        },
+    }
+
+
+@v1_router.get("/company/employees")
+def v1_company_list_employees(
+    organization_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(require_roles("company_admin", "fleet_manager", "safety_officer", "admin")),
+):
+    org_id = organization_id or user.get("organization_id") or "ORG-DEMO-LOGISTICS"
+    require_organization_access(user, org_id)
+    return {"success": True, "employees": list_company_employees(org_id)}
+
+
+@v1_router.post("/company/employees", status_code=201)
+def v1_company_add_employee(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_roles("company_admin", "fleet_manager", "admin")),
+):
+    org_id = payload.get("organization_id") or user.get("organization_id") or "ORG-DEMO-LOGISTICS"
+    require_organization_access(user, org_id)
+    try:
+        emp = add_company_employee(org_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"success": True, "employee": emp}
+
+
+@v1_router.patch("/company/employees/{employee_id}")
+def v1_company_update_employee(
+    employee_id: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_roles("company_admin", "fleet_manager", "admin")),
+):
+    org_id = payload.get("organization_id") or user.get("organization_id") or "ORG-DEMO-LOGISTICS"
+    require_organization_access(user, org_id)
+    emp = update_company_employee(org_id, employee_id, payload)
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    return {"success": True, "employee": emp}
+
+
+@v1_router.delete("/company/employees/{employee_id}")
+def v1_company_delete_employee(
+    employee_id: str,
+    organization_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(require_roles("company_admin", "admin")),
+):
+    org_id = organization_id or user.get("organization_id") or "ORG-DEMO-LOGISTICS"
+    require_organization_access(user, org_id)
+    if not remove_company_employee(org_id, employee_id):
+        raise HTTPException(status_code=404, detail="Employee not found")
+    return {"success": True, "deleted": True, "employee_id": employee_id}
+
+
+@v1_router.get("/company/vehicles")
+def v1_company_list_vehicles(
+    organization_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(require_roles("company_admin", "fleet_manager", "safety_officer", "admin")),
+):
+    org_id = organization_id or user.get("organization_id") or "ORG-DEMO-LOGISTICS"
+    require_organization_access(user, org_id)
+    return {"success": True, "vehicles": list_company_vehicles(org_id)}
+
+
+@v1_router.patch("/company/vehicles/{vehicle_id}")
+def v1_company_update_vehicle(
+    vehicle_id: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_roles("company_admin", "fleet_manager", "admin")),
+):
+    org_id = payload.get("organization_id") or user.get("organization_id") or "ORG-DEMO-LOGISTICS"
+    require_organization_access(user, org_id)
+    veh = update_company_vehicle(org_id, vehicle_id, payload)
+    if not veh:
+        raise HTTPException(status_code=404, detail="Vehicle not found")
+    return {"success": True, "vehicle": veh}
+
+
+@v1_router.delete("/company/vehicles/{vehicle_id}")
+def v1_company_delete_vehicle(
+    vehicle_id: str,
+    organization_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(require_roles("company_admin", "fleet_manager", "admin")),
+):
+    org_id = organization_id or user.get("organization_id") or "ORG-DEMO-LOGISTICS"
+    require_organization_access(user, org_id)
+    if not remove_company_vehicle(org_id, vehicle_id):
+        raise HTTPException(status_code=404, detail="Vehicle not found")
+    return {"success": True, "deleted": True, "vehicle_id": vehicle_id}
+
+
+# ----------------- 13-ROLE MATRIX, WORKFLOW ENGINE & NOTIFICATIONS -----------------
+
+@v1_router.get("/roles/matrix")
+def v1_roles_matrix():
+    return build_13_role_matrix()
+
+
+@v1_router.post("/workflow/reports/{report_id}/transition")
+def v1_workflow_transition(
+    report_id: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    next_stage = str(payload.get("next_stage") or payload.get("status") or "").strip()
+    if not next_stage:
+        raise HTTPException(status_code=422, detail="next_stage is required.")
+    try:
+        res = transition_report_stage(
+            report_id=report_id,
+            next_stage=next_stage,
+            actor_id=user["sub"],
+            actor_role=user["role"],
+            note=payload.get("note"),
+            track=payload.get("track"),
+            actor_region_id=user.get("jurisdiction_id"),
+            evidence_ref=payload.get("evidence_ref"),
+            evidence_refs=payload.get("evidence_refs"),
+        )
+        return {"success": True, **res}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@v1_router.post("/workflow/reports/{report_id}/reassign")
+def v1_workflow_reassign(
+    report_id: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    target_user_id = str(payload.get("target_user_id") or "").strip()
+    reason = str(payload.get("reason") or payload.get("note") or "").strip()
+    if not target_user_id:
+        raise HTTPException(status_code=422, detail="target_user_id is required.")
+    try:
+        res = reassign_report(
+            report_id=report_id,
+            target_user_id=target_user_id,
+            actor_id=user["sub"],
+            actor_role=user["role"],
+            reason=reason,
+            actor_region_id=user.get("jurisdiction_id"),
+        )
+        return {"success": True, **res}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@v1_router.get("/workflow/reports/{report_id}/timeline")
+def v1_workflow_timeline(
+    report_id: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    from raksh_path.db.database import get_field_report_by_id
+    rep = get_field_report_by_id(report_id)
+    if not rep:
+        raise HTTPException(status_code=404, detail=f"Report '{report_id}' not found")
+    if not can_view_report_timeline(rep, user):
+        raise HTTPException(status_code=403, detail="Not authorized to view this report's timeline")
+    try:
+        return {"success": True, **get_report_timeline(report_id, viewer_role=user.get("role"))}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@v1_router.get("/workflow/queue")
+def v1_workflow_queue(
+    region_id: Optional[str] = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    items = get_workflow_queue_for_role(
+        user["role"],
+        region_id=region_id,
+        limit=limit,
+        user_id=user["sub"],
+        user_region_id=user.get("jurisdiction_id"),
+    )
+    return {"success": True, "role": user["role"], "count": len(items), "reports": items}
+
+
+@v1_router.get("/notifications")
+def v1_list_notifications(
+    unread_only: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    items = get_notifications_for_user(
+        user_id=user["sub"],
+        role=user["role"],
+        organization_id=user.get("organization_id"),
+        unread_only=unread_only,
+        limit=limit,
+    )
+    return {"success": True, "count": len(items), "notifications": items}
+
+
+@v1_router.post("/notifications/{notification_id}/read")
+def v1_mark_notification_read(
+    notification_id: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    updated = mark_notification_read(notification_id, user["sub"], user["role"])
+    if not updated:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    return {"success": True, "notification": updated}
+
+
+@v1_router.post("/notifications/read-all")
+def v1_mark_all_notifications_read(user: Dict[str, Any] = Depends(get_current_user)):
+    count = mark_all_notifications_read(user["sub"], user["role"])
+    return {"success": True, "marked_read": count}
 
 
 @v1_router.post("/reports/verify-score")

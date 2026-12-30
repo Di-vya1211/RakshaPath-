@@ -9,6 +9,7 @@ import math
 from datetime import timedelta
 import logging
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Dict, Any, List, Optional
 
 import httpx
@@ -55,21 +56,77 @@ def _weather_window(data, synced_at):
     return end.isoformat(), rain, forecast
 
 
+def _parse_retry_after_seconds(value: Optional[str], now: datetime) -> Optional[float]:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        return max(0.0, float(int(raw)))
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (dt.astimezone(timezone.utc) - now).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 class OpenMeteoWeatherAdapter(DataSourceAdapter):
     source_id = "open_meteo_weather"
     source_name = "Open-Meteo Weather & Precipitation Forecast"
     category = "weather"
     poll_interval_sec = 600
     requires_credentials = False
+    base_backoff_sec = 300.0   # 5 minutes
+    max_backoff_sec = 3600.0   # 1 hour cap
+
+    def __init__(self, clock=None):
+        super().__init__()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._cooldown_until: Optional[datetime] = None
+        self._consecutive_429s: int = 0
+
+    def _in_cooldown(self, now: datetime) -> bool:
+        return self._cooldown_until is not None and now < self._cooldown_until
+
+    def get_health(self) -> Dict[str, Any]:
+        health = super().get_health()
+        now = self._clock()
+        if self._in_cooldown(now):
+            health["status"] = "unavailable"
+            health["is_live_verified"] = False
+            health["stale"] = True
+            health["cooldown_until"] = self._cooldown_until.isoformat()
+            health["consecutive_429s"] = self._consecutive_429s
+        return health
 
     async def fetch(self, region_id: str, lat: float, lon: float) -> AdapterFetchResult:
+        now = self._clock()
+        synced_at = now.isoformat()
+        if self._in_cooldown(now):
+            until_iso = self._cooldown_until.isoformat()
+            logger.info("Open-Meteo Weather in 429 cooldown until %s; skipping fetch for %s", until_iso, region_id)
+            res = AdapterFetchResult(
+                source_id=self.source_id,
+                source_name=self.source_name,
+                category=self.category,
+                status="unavailable",
+                last_sync_at=synced_at,
+                observations=[],
+                error=f"Cooldown active after HTTP 429 until {until_iso} (weather unavailable/stale — not fresh or safe)",
+                is_live_verified=False,
+            )
+            self.last_result = res
+            return res
+
         url = (
             f"https://api.open-meteo.com/v1/forecast"
             f"?latitude={lat}&longitude={lon}"
             f"&current=precipitation,rain,weather_code,wind_speed_10m"
             f"&hourly=precipitation,rain&forecast_days=2&timezone=UTC"
         )
-        synced_at = _now_iso()
         try:
             async with httpx.AsyncClient(timeout=4.5) as client:
                 resp = await client.get(url)
@@ -97,6 +154,8 @@ class OpenMeteoWeatherAdapter(DataSourceAdapter):
                 },
             }
             save_sensor_observation(obs)
+            self._consecutive_429s = 0
+            self._cooldown_until = None
             res = AdapterFetchResult(
                 source_id=self.source_id,
                 source_name=self.source_name,
@@ -107,6 +166,39 @@ class OpenMeteoWeatherAdapter(DataSourceAdapter):
                 observations=[obs],
                 is_live_verified=True,
             )
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code == 429:
+                self._consecutive_429s += 1
+                exp_delay = min(self.base_backoff_sec * (2 ** (self._consecutive_429s - 1)), self.max_backoff_sec)
+                retry_after = _parse_retry_after_seconds((exc.response.headers or {}).get("Retry-After"), now)
+                delay = min(retry_after, self.max_backoff_sec) if retry_after is not None else exp_delay
+                self._cooldown_until = now + timedelta(seconds=delay)
+                until_iso = self._cooldown_until.isoformat()
+                logger.warning(
+                    "Open-Meteo Weather HTTP 429 for %s; backing off %.0fs until %s (attempt #%d)",
+                    region_id, delay, until_iso, self._consecutive_429s,
+                )
+                res = AdapterFetchResult(
+                    source_id=self.source_id,
+                    source_name=self.source_name,
+                    category=self.category,
+                    status="unavailable",
+                    last_sync_at=synced_at,
+                    observations=[],
+                    error=f"HTTP 429 rate limited; cooldown until {until_iso} (weather unavailable/stale — not fresh or safe)",
+                    is_live_verified=False,
+                )
+            else:
+                logger.warning("Open-Meteo Weather fetch unavailable for %s: %s", region_id, exc)
+                res = AdapterFetchResult(
+                    source_id=self.source_id,
+                    source_name=self.source_name,
+                    category=self.category,
+                    status="unavailable",
+                    last_sync_at=synced_at,
+                    error=str(exc),
+                    is_live_verified=False,
+                )
         except Exception as exc:
             logger.warning("Open-Meteo Weather fetch unavailable for %s: %s", region_id, exc)
             res = AdapterFetchResult(

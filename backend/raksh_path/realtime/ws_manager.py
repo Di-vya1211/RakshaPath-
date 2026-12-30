@@ -15,33 +15,63 @@ from raksh_path.core.security import normalize_role, verify_access_token
 
 logger = logging.getLogger("raksh_path.ws")
 
-# Event-level RBAC matrix: which roles are allowed to receive each event stream
+ALL_13_ROLES: Set[str] = {
+    "citizen", "driver", "field_crew", "dispatcher", "commander", "admin",
+    "company_admin", "safety_officer", "fleet_manager",
+    "transport_officer", "district_officer", "depot_manager", "gov_admin",
+}
+
+OPS_AND_GOV_ROLES: Set[str] = {
+    "field_crew", "dispatcher", "commander", "admin",
+    "transport_officer", "district_officer", "depot_manager", "gov_admin",
+    "company_admin", "safety_officer", "fleet_manager",
+}
+
+PUBLIC_EVENTS: Set[str] = {
+    "system.connected",
+    "system.pong",
+    "mode.changed",
+    "road.closed",
+    "flood.prediction_updated",
+    "shelter.capacity_updated",
+    "alert.created",
+}
+
+GLOBAL_MONITOR_ROLES: Set[str] = {"admin", "gov_admin"}
+
+# Event-level RBAC matrix: which roles are allowed to receive each event stream.
+# Private report, workflow, resolution, and notification events are NOT broadcast to ALL_13_ROLES.
 EVENT_ROLE_MATRIX: Dict[str, Set[str]] = {
-    "system.connected": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "system.pong": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "mode.changed": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "incident.created": {"field_crew", "dispatcher", "commander", "admin"},
-    "incident.claimed": {"dispatcher", "commander", "admin"},
-    "incident.released": {"dispatcher", "commander", "admin"},
-    "incident.priority_updated": {"field_crew", "dispatcher", "commander", "admin"},
-    "incident.resolved": {"field_crew", "dispatcher", "commander", "admin"},
-    "citizen.report": {"dispatcher", "commander", "admin"},
-    "sos.created": {"dispatcher", "commander", "admin"},
-    "road.closed": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "flood.prediction_updated": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "crew.location_updated": {"field_crew", "dispatcher", "commander", "admin"},
-    "dispatch.assigned": {"field_crew", "dispatcher", "commander", "admin"},
+    "system.connected": ALL_13_ROLES,
+    "system.pong": ALL_13_ROLES,
+    "mode.changed": ALL_13_ROLES,
+    "incident.created": OPS_AND_GOV_ROLES,
+    "incident.claimed": {"dispatcher", "commander", "admin", "gov_admin", "district_officer"},
+    "incident.released": {"dispatcher", "commander", "admin", "gov_admin", "district_officer"},
+    "incident.priority_updated": OPS_AND_GOV_ROLES,
+    "incident.resolved": OPS_AND_GOV_ROLES,
+    "citizen.report": {"dispatcher", "commander", "admin", "field_crew", "district_officer"},
+    "sos.created": {"dispatcher", "commander", "district_officer", "admin", "field_crew"},
+    "mountain.need_help": {"dispatcher", "commander", "district_officer", "admin", "gov_admin"},
+    "road.closed": ALL_13_ROLES,
+    "flood.prediction_updated": ALL_13_ROLES,
+    "crew.location_updated": OPS_AND_GOV_ROLES,
+    "dispatch.assigned": {"field_crew", "dispatcher", "commander", "admin", "district_officer", "gov_admin"},
     "dispatch.reoptimized": {"field_crew", "dispatcher", "commander", "admin"},
     "dispatch.proposal_created": {"dispatcher", "commander", "admin"},
     "dispatch.proposal_decided": {"field_crew", "dispatcher", "commander", "admin"},
-    "route.reliability_changed": {"field_crew", "dispatcher", "commander", "admin"},
-    "route.recalculation_alert": {"field_crew", "dispatcher", "commander", "admin"},
-    "shelter.capacity_updated": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "alert.created": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "sensor.observation": {"field_crew", "dispatcher", "commander", "admin"},
-    "report.submitted": {"field_crew", "dispatcher", "commander", "admin"},
-    "report.verified": {"citizen", "field_crew", "dispatcher", "commander", "admin"},
-    "dispatcher.presence": {"dispatcher", "commander", "admin"},
+    "route.reliability_changed": OPS_AND_GOV_ROLES,
+    "route.recalculation_alert": OPS_AND_GOV_ROLES,
+    "shelter.capacity_updated": ALL_13_ROLES,
+    "alert.created": ALL_13_ROLES,
+    "sensor.observation": OPS_AND_GOV_ROLES,
+    "report.submitted": OPS_AND_GOV_ROLES,
+    "report.verified": OPS_AND_GOV_ROLES,
+    "workflow.transitioned": OPS_AND_GOV_ROLES,
+    "workflow.reassigned": OPS_AND_GOV_ROLES,
+    "notification.created": set(),  # Strictly targeted by recipient_user_id / recipient_role
+    "id_verification.updated": {"admin", "gov_admin", "company_admin"},
+    "dispatcher.presence": {"dispatcher", "commander", "admin", "gov_admin"},
 }
 
 
@@ -91,13 +121,17 @@ class WebSocketManager:
         claims = self.authenticate_handshake(token)
         await websocket.accept()
         conn_id = f"WS-{uuid.uuid4().hex[:8].upper()}"
+        conn_role = normalize_role(claims.get("role"))
+        effective_region = claims.get("jurisdiction_id") or region_id
+        if conn_role in ("citizen", "driver") or not claims.get("authenticated"):
+            effective_region = region_id
         conn = WSConnection(
             connection_id=conn_id,
             websocket=websocket,
             user_id=claims["sub"],
-            role=normalize_role(claims.get("role")),
+            role=conn_role,
             display_name=claims.get("display_name", claims["sub"]),
-            region_id=region_id,
+            region_id=effective_region,
             authenticated=bool(claims.get("authenticated", False)),
         )
         self._connections[conn_id] = conn
@@ -184,6 +218,53 @@ class WebSocketManager:
         allowed = EVENT_ROLE_MATRIX.get(event_type, {"dispatcher", "commander", "admin"})
         return role in allowed
 
+    def _is_recipient_allowed(
+        self,
+        conn: WSConnection,
+        event_type: str,
+        region_id: Optional[str] = None,
+        recipient_user_id: Optional[str] = None,
+        recipient_role: Optional[str] = None,
+        allowed_user_ids: Optional[Set[str]] = None,
+    ) -> bool:
+        if event_type in PUBLIC_EVENTS:
+            if region_id and conn.region_id and conn.region_id != region_id and event_type not in ("mode.changed", "alert.created"):
+                return False
+            return True
+
+        # Non-public events require an authenticated socket
+        if not conn.authenticated:
+            return False
+
+        # Strictly targeted notifications never broadcast to unrelated users/roles
+        if event_type == "notification.created":
+            if recipient_user_id:
+                return conn.user_id == recipient_user_id
+            if recipient_role:
+                if conn.role != normalize_role(recipient_role):
+                    return False
+                if region_id and conn.role not in GLOBAL_MONITOR_ROLES and conn.region_id != region_id:
+                    return False
+                return True
+            return False
+
+        # Explicitly permitted recipient (e.g. original citizen on their own report's resolution)
+        if allowed_user_ids and conn.user_id in allowed_user_ids:
+            return True
+
+        # If strictly scoped to a specific user_id (e.g., private assignment), only allow that user or global monitor
+        if recipient_user_id and event_type == "workflow.reassigned":
+            return conn.user_id == recipient_user_id or conn.role in GLOBAL_MONITOR_ROLES
+
+        if not self._is_role_allowed(conn.role, event_type):
+            return False
+
+        # Enforce region scope for non-global roles (NULL jurisdiction gets no regional access)
+        if region_id and conn.role not in GLOBAL_MONITOR_ROLES:
+            if not conn.region_id or conn.region_id != region_id:
+                return False
+        return True
+
     async def broadcast(
         self,
         event_type: str,
@@ -191,6 +272,9 @@ class WebSocketManager:
         region_id: Optional[str] = None,
         data_origin: str = "live",
         event_id: Optional[str] = None,
+        recipient_user_id: Optional[str] = None,
+        recipient_role: Optional[str] = None,
+        allowed_user_ids: Optional[Set[str]] = None,
     ) -> Optional[Dict[str, Any]]:
         if event_id and event_id in self._seen_event_ids:
             return None
@@ -210,11 +294,19 @@ class WebSocketManager:
         self._recent_events.insert(0, event)
         self._recent_events = self._recent_events[:100]
 
+        eff_uid = recipient_user_id or (payload.get("recipient_user_id") if isinstance(payload, dict) else None)
+        eff_role = recipient_role or (payload.get("recipient_role") if isinstance(payload, dict) else None)
+
         stale_ids: List[str] = []
         for conn_id, conn in list(self._connections.items()):
-            if not self._is_role_allowed(conn.role, event_type):
-                continue
-            if region_id and conn.region_id and conn.region_id != region_id and event_type not in ("mode.changed", "alert.created"):
+            if not self._is_recipient_allowed(
+                conn=conn,
+                event_type=event_type,
+                region_id=region_id,
+                recipient_user_id=eff_uid,
+                recipient_role=eff_role,
+                allowed_user_ids=allowed_user_ids,
+            ):
                 continue
             try:
                 await conn.websocket.send_json(event)
@@ -233,6 +325,9 @@ class WebSocketManager:
         region_id: Optional[str] = None,
         data_origin: str = "live",
         event_id: Optional[str] = None,
+        recipient_user_id: Optional[str] = None,
+        recipient_role: Optional[str] = None,
+        allowed_user_ids: Optional[Set[str]] = None,
     ) -> None:
         """
         Thread-safe fire-and-forget helper usable from both async loop and sync FastAPI threadpool endpoints.
@@ -243,6 +338,9 @@ class WebSocketManager:
             region_id=region_id,
             data_origin=data_origin,
             event_id=event_id,
+            recipient_user_id=recipient_user_id,
+            recipient_role=recipient_role,
+            allowed_user_ids=allowed_user_ids,
         )
         try:
             loop = asyncio.get_running_loop()
