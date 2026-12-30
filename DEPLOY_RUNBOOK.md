@@ -94,7 +94,8 @@ Required **before** deploying PR #8 (otherwise NH107 `rudraprayag` reports and `
    - `FRONTEND_URL=https://rakshapath-divya.vercel.app` (no trailing slash)
    - `RAKSHAPATH_ENV=development` (keep until non-demo staff accounts replace demo accounts)
    - `RAKSHAPATH_PILOT_DIR` (`/data/nh107` on persistent volume, or `/tmp/nh107` on Render Free)
-   - Optional: `FINAL_AUTHORITY_ROLE=district_officer` (default), `ROAD_STATUS_MAX_VALIDITY_MINUTES=120` (default, max 120)
+   - Optional: `FINAL_AUTHORITY_ROLE=district_officer` (default), `ROAD_STATUS_MAX_VALIDITY_MINUTES=120` (default, max 120), `RAKSHAPATH_SACHET_DIR` (optional Sachet preview batch folder)
+   - Note: `POST /api/ml/corridor/segments/{segment_id}/status` **requires** `dataset_sha256` matching the active `nh107_review.geojson` features hash (`422` if missing or mismatched), and any optional `report_id` must exist, be verified by an active authorised verifier, not be rejected/duplicate, belong to `rudraprayag`, and unambiguously match that segment within 250 m (rechecked on every read).
 3. Deploy the approved commit SHA from `develop`.
 4. Smoke-test live:
    - `GET /health/live` → `200`

@@ -5,11 +5,12 @@ import os
 import re
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from raksh_path.core.feature_engineering import number
+from raksh_path.core.pilot_region import _point_to_segment_m, NH107_CORRIDOR_BUFFER_M, PILOT_REGION_ID
 from raksh_path.core.pilot_status import Decision, assess
 from raksh_path.core.security import require_roles, append_chained_audit, normalize_role
 from raksh_path.db.database import (
@@ -24,6 +25,9 @@ pilot_router = APIRouter(prefix="/corridor", tags=["NH107 review"])
 ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError)
 VALID_ROAD_STATUSES = ("OPEN", "CAUTION", "CLOSED", "UNKNOWN")
 AUTHORIZED_ROAD_STATUS_ROLES = ("field_crew", "dispatcher", "commander", "district_officer", "admin", "gov_admin")
+AUTHORIZED_REPORT_VERIFIER_ROLES = {"dispatcher", "commander", "district_officer", "admin", "gov_admin"}
+LINKED_REPORT_VALID_STATUSES = {"verified", "action_in_progress", "resolved"}
+JUNCTION_AMBIGUITY_M = 15.0
 _FORBIDDEN_ML_SOURCES = {"ml", "ml_model", "ai", "model", "auto", "automated", "prediction", "predicted", "forecast", "corridor_model"}
 
 
@@ -127,10 +131,10 @@ def _context(folder, items, stamp, now):
                 source="Open-Meteo and Copernicus GLO-90")
 
 
-def _is_verifier_still_authorized_map() -> Dict[str, bool]:
+def _is_verifier_still_authorized_map(allowed_roles=None) -> Dict[str, bool]:
     """Snapshot live DB user status/role/region for strict read-time authority recheck."""
     auth_map: Dict[str, bool] = {}
-    auth_roles = set(AUTHORIZED_ROAD_STATUS_ROLES)
+    auth_roles = set(allowed_roles or AUTHORIZED_ROAD_STATUS_ROLES)
     try:
         users = get_all_users()
     except Exception:
@@ -149,14 +153,73 @@ def _is_verifier_still_authorized_map() -> Dict[str, bool]:
         if roles & {"admin", "gov_admin"}:
             auth_map[uid] = True
             continue
-        auth_map[uid] = u.get("jurisdiction_id") == "rudraprayag"
+        auth_map[uid] = u.get("jurisdiction_id") == PILOT_REGION_ID
     return auth_map
+
+
+def _distance_to_feature_m(lat: float, lon: float, feat: Dict[str, Any]) -> float:
+    coords = (feat.get("geometry") or {}).get("coordinates") or []
+    best = float("inf")
+    for i in range(len(coords) - 1):
+        lon1, lat1 = float(coords[i][0]), float(coords[i][1])
+        lon2, lat2 = float(coords[i + 1][0]), float(coords[i + 1][1])
+        d = _point_to_segment_m(lat, lon, lon1, lat1, lon2, lat2)
+        if d < best:
+            best = d
+    return best
+
+
+def _validate_linked_report(
+    report_id: str,
+    target_segment_id: str,
+    items: Dict[str, Dict[str, Any]],
+    report_verifier_auth_map: Dict[str, bool],
+) -> Optional[str]:
+    """
+    Validates a linked field_report for an NH107 segment.
+    Returns None if valid, otherwise a machine-readable failure reason.
+    """
+    rep = get_field_report_by_id(report_id)
+    if not rep:
+        return "linked_report_missing"
+
+    verif_status = str(rep.get("verification_status") or "").strip().lower()
+    if verif_status in ("rejected", "duplicate"):
+        return "linked_report_rejected"
+    if verif_status not in LINKED_REPORT_VALID_STATUSES:
+        return "linked_report_unverified"
+
+    verifier_id = str(rep.get("verified_by") or "").strip()
+    if not verifier_id or report_verifier_auth_map.get(verifier_id) is not True:
+        return "linked_report_verifier_unauthorized"
+
+    if rep.get("region_id") != PILOT_REGION_ID:
+        return "linked_report_wrong_region"
+
+    lat, lon = rep.get("lat"), rep.get("lon")
+    if lat is None or lon is None:
+        return "linked_report_missing_gps"
+
+    f_lat, f_lon = float(lat), float(lon)
+    dists = {sid: _distance_to_feature_m(f_lat, f_lon, feat) for sid, feat in items.items()}
+    target_dist = dists.get(target_segment_id, float("inf"))
+    if target_dist > NH107_CORRIDOR_BUFFER_M:
+        return "linked_report_outside_segment"
+
+    nearest_sid, nearest_dist = min(dists.items(), key=lambda kv: kv[1])
+    # Reject ambiguous junctions first (floating-point ties at shared endpoints are <= 15m apart)
+    for sid, d in dists.items():
+        if sid != target_segment_id and abs(d - target_dist) <= JUNCTION_AMBIGUITY_M and target_dist - nearest_dist <= JUNCTION_AMBIGUITY_M:
+            return "linked_report_ambiguous_junction"
+    if nearest_sid != target_segment_id:
+        return "linked_report_wrong_segment"
+    return None
 
 
 def _apply_assessed_statuses(items: Dict[str, Dict[str, Any]], dataset_sha256: str, now: datetime) -> None:
     """
-    Re-evaluates expiry, verifier authority, conflict detection, and dataset hash on EVERY read
-    using pilot_status.assess(). Never falls back to an older record.
+    Re-evaluates expiry, verifier authority, conflict detection, dataset hash, and linked report validity
+    on EVERY read using pilot_status.assess(). Never falls back to an older record.
     """
     try:
         unresolved = get_unresolved_road_status_events()
@@ -170,7 +233,8 @@ def _apply_assessed_statuses(items: Dict[str, Dict[str, Any]], dataset_sha256: s
             by_seg.setdefault(sid, []).append(row)
 
     max_age = get_max_validity_timedelta()
-    auth_map = _is_verifier_still_authorized_map()
+    auth_map = _is_verifier_still_authorized_map(AUTHORIZED_ROAD_STATUS_ROLES)
+    report_verifier_auth_map = _is_verifier_still_authorized_map(AUTHORIZED_REPORT_VERIFIER_ROLES)
 
     for sid, feat in items.items():
         props = feat["properties"]
@@ -186,6 +250,25 @@ def _apply_assessed_statuses(items: Dict[str, Dict[str, Any]], dataset_sha256: s
                 status="UNKNOWN",
                 reason="Dataset hash mismatch — re-verification required",
                 decision_reason="dataset_hash_mismatch",
+                dataset_sha256=dataset_sha256,
+                preview_only=True,
+                dispatch_allowed=False,
+            )
+            continue
+
+        # Any unresolved row whose linked report is no longer valid forces UNKNOWN (no fallback)
+        invalid_report_reason = None
+        for r in rows:
+            rep_id = r.get("report_id")
+            if rep_id:
+                invalid_report_reason = _validate_linked_report(rep_id, sid, items, report_verifier_auth_map)
+                if invalid_report_reason:
+                    break
+        if invalid_report_reason:
+            props.update(
+                status="UNKNOWN",
+                reason=f"Linked report invalid ({invalid_report_reason}) — re-verification required",
+                decision_reason=invalid_report_reason,
                 dataset_sha256=dataset_sha256,
                 preview_only=True,
                 dispatch_allowed=False,
@@ -322,8 +405,10 @@ def set_segment_status(
     if src_norm in _FORBIDDEN_ML_SOURCES or any(tok in src_norm.split("_") for tok in ("ml", "ai", "model", "auto", "automated", "predicted")):
         raise HTTPException(422, "ML/automated sources cannot set NH107 road status; authorised human verification is required.")
 
-    client_hash = payload.get("dataset_sha256")
-    if client_hash is not None and str(client_hash).strip() != meta["dataset_sha256"]:
+    client_hash = str(payload.get("dataset_sha256") or "").strip()
+    if not client_hash:
+        raise HTTPException(422, "dataset_sha256 is required for road status writes.")
+    if client_hash != meta["dataset_sha256"]:
         raise HTTPException(422, "Submitted dataset_sha256 does not match the active NH107 pilot dataset.")
 
     now = datetime.now(timezone.utc)
@@ -343,8 +428,11 @@ def set_segment_status(
     report_id = payload.get("report_id")
     if report_id is not None:
         report_id = str(report_id).strip() or None
-        if report_id and not get_field_report_by_id(report_id):
-            raise HTTPException(422, f"Referenced report_id '{report_id}' not found.")
+        if report_id:
+            report_verifier_auth_map = _is_verifier_still_authorized_map(AUTHORIZED_REPORT_VERIFIER_ROLES)
+            err_reason = _validate_linked_report(report_id, segment_id, items, report_verifier_auth_map)
+            if err_reason:
+                raise HTTPException(422, f"Invalid linked report_id '{report_id}': {err_reason}.")
 
     saved = record_road_status_event({
         "segment_id": segment_id,

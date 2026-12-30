@@ -46,6 +46,7 @@
   4. `edge_id`-to-NH107 `segment_id` mapping (kept separate from `road_segment_status_*`).
   5. Real non-demo staff accounts (including active `rudraprayag` `district_officer`) before switching `RAKSHAPATH_ENV` to `production`.
   6. Review & merge PR #8 into `develop` (PR #8 supersedes PR #6 and PR #7).
+  7. `POST /api/ml/corridor/segments/{segment_id}/status` requires `dataset_sha256` (`422` if missing/mismatched) and validates any linked `report_id` (exists, verified by active authorised staff, not rejected, `region_id=rudraprayag`, GPS ≤ 250 m & unambiguous nearest segment). Invalid linked reports revert reads to `UNKNOWN` with no fallback.
 
 ---
 
