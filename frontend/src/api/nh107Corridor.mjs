@@ -39,6 +39,12 @@ function toFiniteNumber(val) {
   return Number.isFinite(n) ? n : null;
 }
 
+function cleanSha256(val) {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 /**
  * Resolves a single NH107 segment's access status strictly from verified metadata.
  * Completely ignores weather, terrain, and bridge tags.
@@ -222,6 +228,7 @@ export function normalizeCorridorFeature(feature, resolvedContext, nowMs = Date.
       verified_at: p.verified_at || null,
       expires_at: p.expires_at || null,
       verified_source: p.verified_source || null,
+      dataset_sha256: cleanSha256(p.dataset_sha256),
       preview_only: p.preview_only !== false,
       dispatch_allowed: false,
       weather: normalizeWeatherSnapshot(p.weather, resolvedContext),
@@ -271,6 +278,7 @@ export function normalizeCorridorCollection(doc, nowMs = Date.now()) {
     corridor: doc.corridor || 'NH107',
     previewOnly: doc.preview_only !== false,
     dispatchAllowed: false,
+    datasetSha256: cleanSha256(doc.dataset_sha256) || features.find((f) => f.properties.dataset_sha256)?.properties.dataset_sha256 || null,
     osmBaseTime: doc.osm_base_time || null,
     attribution: doc.attribution || '© OpenStreetMap contributors https://www.openstreetmap.org/copyright',
     note: doc.note || 'Map review only. Weather and terrain do not confirm access.',
@@ -305,6 +313,7 @@ export async function fetchNh107Summary({ signal, basePath = CORRIDOR_BASE_PATH,
       terrainAvailable: toFiniteNumber(doc.terrain_available) ?? 0,
       previewOnly: doc.preview_only !== false,
       dispatchAllowed: false,
+      datasetSha256: cleanSha256(doc.dataset_sha256),
       osmBaseTime: doc.osm_base_time || null,
       context: resolveNh107Context(doc.context, nowMs),
     };
@@ -339,6 +348,7 @@ export async function fetchNh107SegmentById(segmentId, { signal, basePath = CORR
     return {
       ok: true,
       context,
+      datasetSha256: cleanSha256(doc?.dataset_sha256) || feature.properties.dataset_sha256 || null,
       osmBaseTime: doc?.osm_base_time || null,
       attribution: doc?.attribution || null,
       feature,

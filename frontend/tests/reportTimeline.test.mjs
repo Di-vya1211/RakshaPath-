@@ -80,7 +80,9 @@ test('EN/HI labels and error classification work cleanly', () => {
   assert.equal(getStageLabel('Field verified', 'en'), 'Field Verified');
   assert.equal(getStageLabel('Field verified', 'hi'), 'फ़ील्ड सत्यापित');
   assert.equal(getStageLabel('SOMETHING_WEIRD', 'en'), 'Unknown stage');
-  assert.equal(getRoleLabel('admin', 'en'), 'Final Authority');
+  assert.equal(getRoleLabel('admin', 'en'), 'Admin');
+  assert.equal(getRoleLabel('district_officer', 'en'), 'District Officer');
+  assert.equal(getRoleLabel('district_officer', 'hi'), 'जिला अधिकारी');
   assert.equal(getRoleLabel('field_crew', 'hi'), 'फ़ील्ड क्रू');
   assert.equal(classifyTimelineError({ status: 401 }), 'unauthorized');
   assert.equal(classifyTimelineError({ status: 403 }), 'forbidden');

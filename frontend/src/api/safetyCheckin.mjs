@@ -21,12 +21,30 @@ function getStorage(storage) {
   return null;
 }
 
+export const CLIENT_SAFETY_STATUSES = ['SAFE', 'NEED_HELP'];
+
+/**
+ * Normalizes client-allowed safety status values to PR #8 uppercase contract.
+ * Accepts legacy lowercase 'safe'/'need_help' so existing queued check-ins keep working.
+ * Rejects server-only 'NO_RESPONSE' and unrecognized values by returning null.
+ */
+export function normalizeSafetyStatus(value) {
+  const norm = String(value ?? '').trim().toUpperCase();
+  return CLIENT_SAFETY_STATUSES.includes(norm) ? norm : null;
+}
+
 export function loadCheckinQueue(storage = null) {
   const store = getStorage(storage);
   if (!store) return [];
   try {
     const raw = JSON.parse(store.getItem(OFFLINE_CHECKIN_QUEUE_KEY) || '[]');
-    return Array.isArray(raw) ? raw.filter((item) => item && typeof item.client_event_id === 'string') : [];
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((item) => item && typeof item.client_event_id === 'string')
+      .map((item) => {
+        const normalized = normalizeSafetyStatus(item.safety_status);
+        return normalized ? { ...item, safety_status: normalized } : item;
+      });
   } catch {
     return [];
   }
@@ -60,7 +78,7 @@ export function createCheckinRecord({
   recordedAt = new Date().toISOString(),
   clientEventId = `CHK-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
 } = {}) {
-  const status = safetyStatus === 'need_help' ? 'need_help' : 'safe';
+  const status = normalizeSafetyStatus(safetyStatus) || 'SAFE';
   const validLat = typeof lat === 'number' && Number.isFinite(lat) ? lat : null;
   const validLon = typeof lon === 'number' && Number.isFinite(lon) ? lon : null;
   return {
@@ -97,22 +115,30 @@ export function removeQueuedCheckin(clientEventId, storage = null) {
  */
 export async function submitSafetyCheckin(
   record,
-  { apiBase = API_BASE_URL, fetchImpl = globalThis.fetch, signal, onSlowRequest, timeoutMs = 60000 } = {}
+  { apiBase = API_BASE_URL, fetchImpl = globalThis.fetch, signal, onSlowRequest, timeoutMs = 60000, authToken = null } = {}
 ) {
   if (!record || !record.client_event_id || !record.recorded_at) {
     return { ok: false, error: 'invalid_record' };
+  }
+  const normalizedStatus = normalizeSafetyStatus(record.safety_status);
+  if (!normalizedStatus) {
+    return { ok: false, error: 'invalid_status' };
   }
   let slowTimer = null;
   if (typeof onSlowRequest === 'function') {
     slowTimer = setTimeout(() => onSlowRequest(true), 4000);
   }
   try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (typeof authToken === 'string' && authToken.trim()) {
+      headers.Authorization = `Bearer ${authToken.trim()}`;
+    }
     const res = await fetchImpl(`${apiBase}/api/v1/mountain/checkin`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         trail_id: record.trail_id,
-        safety_status: record.safety_status,
+        safety_status: normalizedStatus,
         lat: record.lat,
         lon: record.lon,
         note: record.note,
@@ -122,7 +148,8 @@ export async function submitSafetyCheckin(
       signal: signal || (typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined),
     });
     if (!res.ok) {
-      return { ok: false, error: res.status >= 500 ? 'server_error' : 'request_failed', status: res.status };
+      const error = res.status >= 500 ? 'server_error' : res.status === 422 ? 'validation_failed' : 'request_failed';
+      return { ok: false, error, status: res.status };
     }
     const data = await res.json().catch(() => null);
     const checkinId = data?.checkin?.checkin_id;
@@ -133,8 +160,13 @@ export async function submitSafetyCheckin(
       ok: true,
       checkinId,
       recordedAt: record.recorded_at,
-      safetyStatus: record.safety_status,
-      // Explicitly never claim emergency services or contacts were notified.
+      safetyStatus: normalizedStatus,
+      duplicate: Boolean(data.duplicate),
+      autoDispatch: Boolean(data.auto_dispatch),
+      realDispatch: Boolean(data.real_dispatch),
+      isDemo: Boolean(data.is_demo),
+      serverMessage: typeof data.message === 'string' ? data.message : null,
+      // Explicitly never claim responders or emergency services were notified.
       emergencyNotified: false,
     };
   } catch (err) {

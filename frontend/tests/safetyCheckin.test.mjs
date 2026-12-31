@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   OFFLINE_CHECKIN_QUEUE_KEY,
+  normalizeSafetyStatus,
   createCheckinRecord,
   enqueueCheckin,
   loadCheckinQueue,
@@ -70,7 +71,87 @@ test('submitSafetyCheckin sends original recorded_at and never claims emergency 
   assert.equal(res.checkinId, 'TRKCHK-ABC123');
   assert.equal(res.emergencyNotified, false);
   assert.equal(capturedBody.recorded_at, '2026-12-28T09:15:00.000Z');
-  assert.equal(capturedBody.safety_status, 'need_help');
+  assert.equal(capturedBody.safety_status, 'NEED_HELP');
+  assert.equal(res.safetyStatus, 'NEED_HELP');
+});
+
+test('legacy lowercase queued check-ins normalize cleanly, NO_RESPONSE is rejected, and PR #8 flags are preserved', async () => {
+  const store = makeMemoryStorage();
+  store.setItem(
+    OFFLINE_CHECKIN_QUEUE_KEY,
+    JSON.stringify([
+      {
+        client_event_id: 'CHK-LEGACY',
+        trail_id: 'guptkashi-sonprayag-gaurikund',
+        safety_status: 'need_help',
+        lat: 30.65,
+        lon: 79.02,
+        note: 'Legacy queued entry',
+        recorded_at: '2026-12-27T08:00:00.000Z',
+      },
+    ])
+  );
+  const loaded = loadCheckinQueue(store);
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].safety_status, 'NEED_HELP');
+  assert.equal(loaded[0].recorded_at, '2026-12-27T08:00:00.000Z');
+
+  assert.equal(normalizeSafetyStatus('NO_RESPONSE'), null);
+  const rejected = await submitSafetyCheckin(
+    {
+      client_event_id: 'CHK-BAD',
+      recorded_at: '2026-12-28T09:00:00.000Z',
+      safety_status: 'NO_RESPONSE',
+    },
+    {
+      apiBase: 'http://localhost:8000',
+      fetchImpl: async () => {
+        throw new Error('should not be called');
+      },
+    }
+  );
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error, 'invalid_status');
+
+  let capturedHeaders = null;
+  let capturedBody = null;
+  const res = await submitSafetyCheckin(loaded[0], {
+    apiBase: 'http://localhost:8000',
+    authToken: 'test-token',
+    fetchImpl: async (_url, opts) => {
+      capturedHeaders = opts.headers;
+      capturedBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          duplicate: true,
+          auto_dispatch: false,
+          real_dispatch: false,
+          is_demo: true,
+          message: 'DEMO ONLY: no emergency services have been contacted. If you are in danger, call 112 now.',
+          checkin: { checkin_id: 'TRKCHK-DUP1' },
+        }),
+      };
+    },
+  });
+  assert.equal(capturedHeaders.Authorization, 'Bearer test-token');
+  assert.equal(capturedBody.safety_status, 'NEED_HELP');
+  assert.equal(capturedBody.recorded_at, '2026-12-27T08:00:00.000Z');
+  assert.equal(res.ok, true);
+  assert.equal(res.duplicate, true);
+  assert.equal(res.autoDispatch, false);
+  assert.equal(res.realDispatch, false);
+  assert.equal(res.isDemo, true);
+  assert.equal(res.emergencyNotified, false);
+
+  const http422 = await submitSafetyCheckin(loaded[0], {
+    apiBase: 'http://localhost:8000',
+    fetchImpl: async () => ({ ok: false, status: 422 }),
+  });
+  assert.equal(http422.ok, false);
+  assert.equal(http422.status, 422);
+  assert.equal(http422.error, 'validation_failed');
 });
 
 test('submitSafetyCheckin rejects missing checkin_id, HTTP errors, and network failures honestly', async () => {

@@ -38,7 +38,7 @@ const ROLE_LABELS_I18N = {
   field_crew: { en: 'Field Crew', hi: 'फ़ील्ड क्रू' },
   dispatcher: { en: 'Dispatcher', hi: 'डिस्पैचर' },
   commander: { en: 'Commander', hi: 'कमांडर' },
-  admin: { en: 'Final Authority', hi: 'अंतिम प्राधिकरण' },
+  admin: { en: 'Admin', hi: 'एडमिन' },
   company_admin: { en: 'Company Admin', hi: 'कंपनी एडमिन' },
   safety_officer: { en: 'Safety Officer', hi: 'सुरक्षा अधिकारी' },
   fleet_manager: { en: 'Fleet Manager', hi: 'फ़्लीट प्रबंधक' },

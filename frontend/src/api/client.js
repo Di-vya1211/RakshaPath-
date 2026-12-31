@@ -669,11 +669,21 @@ export const api = {
   },
 
   verifyFieldReport: async (reportId, status, notes = '') => {
-    return await apiFetch(`/reports/field/${reportId}/verify`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status, notes }),
-    });
+    try {
+      return await apiFetch(`/reports/field/${reportId}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status, notes }),
+      });
+    } catch (err) {
+      if (err?.status === 409) {
+        err.code = 'EARLY_VERIFICATION_CONFLICT';
+        if (!err.data?.detail) {
+          err.message = 'Cannot verify yet (HTTP 409): complete the earlier workflow stage first.';
+        }
+      }
+      throw err;
+    }
   },
 
   getReportTimeline: async (reportId, { signal, onSlowRequest } = {}) => {

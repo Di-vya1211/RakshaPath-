@@ -202,3 +202,23 @@ test('fetch helpers map 503 and 404 cleanly', async () => {
     globalThis.fetch = orig;
   }
 });
+
+test('normalizeCorridorCollection preserves dataset_sha256 on collection and features without altering status rules', () => {
+  const doc = {
+    type: 'FeatureCollection',
+    corridor: 'NH107',
+    preview_only: true,
+    dataset_sha256: 'abc123def456',
+    context: VALID_CTX,
+    features: [
+      makeFeature('NH107-1', { dataset_sha256: 'abc123def456', status: 'OPEN' }),
+      makeFeature('NH107-2', { dataset_sha256: '   ' }),
+    ],
+  };
+  const out = normalizeCorridorCollection(doc, NOW);
+  assert.equal(out.ok, true);
+  assert.equal(out.datasetSha256, 'abc123def456');
+  assert.equal(out.features[0].properties.dataset_sha256, 'abc123def456');
+  assert.equal(out.features[1].properties.dataset_sha256, null);
+  assert.equal(out.features[0].properties.effective_status, 'UNKNOWN');
+});

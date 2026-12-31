@@ -14,6 +14,7 @@ import {
   enqueueCheckin,
   formatCheckinTimeIst,
   loadCheckinQueue,
+  normalizeSafetyStatus,
   removeQueuedCheckin,
   submitSafetyCheckin,
 } from '../api/safetyCheckin.mjs';
@@ -60,9 +61,13 @@ export default function SafetyCheckinCard({ lang = 'en' }) {
     if (res.ok) {
       setLastResult({
         kind: 'received',
-        safetyStatus,
+        safetyStatus: res.safetyStatus,
         checkinId: res.checkinId,
         recordedAt: res.recordedAt,
+        duplicate: Boolean(res.duplicate),
+        isDemo: Boolean(res.isDemo),
+        autoDispatch: Boolean(res.autoDispatch),
+        realDispatch: Boolean(res.realDispatch),
       });
       setNote('');
     } else {
@@ -70,7 +75,7 @@ export default function SafetyCheckinCard({ lang = 'en' }) {
       setQueue(next);
       setLastResult({
         kind: 'queued',
-        safetyStatus,
+        safetyStatus: record.safety_status,
         recordedAt: record.recorded_at,
       });
     }
@@ -88,14 +93,18 @@ export default function SafetyCheckinCard({ lang = 'en' }) {
         setQueue(next);
         setLastResult({
           kind: 'received',
-          safetyStatus: item.safety_status,
+          safetyStatus: res.safetyStatus,
           checkinId: res.checkinId,
           recordedAt: item.recorded_at,
+          duplicate: Boolean(res.duplicate),
+          isDemo: Boolean(res.isDemo),
+          autoDispatch: Boolean(res.autoDispatch),
+          realDispatch: Boolean(res.realDispatch),
         });
       } else {
         setLastResult({
           kind: 'queued',
-          safetyStatus: item.safety_status,
+          safetyStatus: normalizeSafetyStatus(item.safety_status) || item.safety_status,
           recordedAt: item.recorded_at,
         });
       }
@@ -110,8 +119,8 @@ export default function SafetyCheckinCard({ lang = 'en' }) {
   };
 
   const needHelpHighlighted =
-    lastResult?.safetyStatus === 'need_help' ||
-    queue.some((item) => item.safety_status === 'need_help');
+    normalizeSafetyStatus(lastResult?.safetyStatus) === 'NEED_HELP' ||
+    queue.some((item) => normalizeSafetyStatus(item.safety_status) === 'NEED_HELP');
 
   return (
     <section className="raksha-card p-5 space-y-3.5 border border-[#F0E5DD]">
@@ -153,7 +162,7 @@ export default function SafetyCheckinCard({ lang = 'en' }) {
         <button
           type="button"
           disabled={submitting}
-          onClick={() => handleCheckin('safe')}
+          onClick={() => handleCheckin('SAFE')}
           className="py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 transition"
         >
           <CheckCircle2 className="w-4 h-4" />
@@ -163,7 +172,7 @@ export default function SafetyCheckinCard({ lang = 'en' }) {
         <button
           type="button"
           disabled={submitting}
-          onClick={() => handleCheckin('need_help')}
+          onClick={() => handleCheckin('NEED_HELP')}
           className="py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 transition"
         >
           <AlertTriangle className="w-4 h-4" />
@@ -192,6 +201,12 @@ export default function SafetyCheckinCard({ lang = 'en' }) {
       {lastResult?.kind === 'received' && (
         <div role="status" className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-1">
           <div className="font-bold">{t(lang, 'checkin_received_msg')}</div>
+          {lastResult.isDemo && (
+            <div className="text-[11px] font-bold text-red-800">{t(lang, 'checkin_demo_notice')}</div>
+          )}
+          {lastResult.duplicate && (
+            <div className="text-[11px] font-semibold text-amber-900">{t(lang, 'checkin_duplicate_msg')}</div>
+          )}
           <div className="text-[11px] font-mono text-[#202124]">
             {t(lang, 'checkin_ref_label')}: {lastResult.checkinId} · {formatCheckinTimeIst(lastResult.recordedAt, lang)}
           </div>
@@ -210,18 +225,20 @@ export default function SafetyCheckinCard({ lang = 'en' }) {
           <div className="text-xs font-bold text-[#202124]">
             {t(lang, 'checkin_queue_title')} ({queue.length})
           </div>
-          {queue.map((item) => (
+          {queue.map((item) => {
+            const isNeedHelp = normalizeSafetyStatus(item.safety_status) === 'NEED_HELP';
+            return (
             <div
               key={item.client_event_id}
               className={`p-3 rounded-xl border text-xs space-y-1.5 ${
-                item.safety_status === 'need_help'
+                isNeedHelp
                   ? 'bg-red-50/70 border-red-200'
                   : 'bg-[#FFF9F5] border-[#F0E5DD]'
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-bold text-[#202124]">
-                  {item.safety_status === 'need_help'
+                  {isNeedHelp
                     ? t(lang, 'checkin_help_btn')
                     : t(lang, 'checkin_safe_btn')}
                 </span>
@@ -237,7 +254,7 @@ export default function SafetyCheckinCard({ lang = 'en' }) {
               </div>
               {item.note && <div className="text-[11px] text-[#202124]">{item.note}</div>}
               <div className="flex flex-wrap gap-2 pt-0.5">
-                {item.safety_status === 'need_help' && (
+                {isNeedHelp && (
                   <a
                     href="tel:112"
                     className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-bold text-[11px] inline-flex items-center gap-1"
@@ -265,7 +282,8 @@ export default function SafetyCheckinCard({ lang = 'en' }) {
                 </button>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </section>
