@@ -4,6 +4,7 @@ import SplashScreen from './components/SplashScreen';
 import AuthPage from './components/AuthPage';
 import HomeInputView from './components/HomeInputView';
 import RouteOutputView from './components/RouteOutputView';
+import RoadStatusView from './components/RoadStatusView';
 import MyReportsView from './components/MyReportsView';
 import ProfileView from './components/ProfileView';
 import MapView from './components/MapView';
@@ -29,15 +30,19 @@ import CompanyDashboardView from './components/CompanyDashboardView';
 import { ShieldAlert, ArrowLeft } from 'lucide-react';
 import { api } from './api/client';
 import { realtimeClient } from './api/realtimeClient';
-import { getDevicePosition, watchDevicePosition } from './api/geolocation';
+import { getDevicePosition, watchDevicePosition, classifyGpsQuality, subscribeGeolocationPermission } from './api/geolocation';
 import { CITY_PRESETS, NETWORK_NODES, VEHICLE_PROFILES } from './api/embeddedEngine';
 import { deriveUnitVehicleProfile, detectCityPreset, formatDisplayName, selectAlerts } from './api/reportUtils';
+import { t } from './api/i18n';
+import { classifyShareError, formatRemainingTime } from './api/sosShareStatus.mjs';
+import { clearOfflineCheckinQueue } from './api/safetyCheckin.mjs';
 
 const ALL_VIEWS = [
   'splash',
   'login',
   'home',
   'route',
+  'road-status',
   'reports',
   'alerts',
   'nearby',
@@ -181,8 +186,8 @@ export default function App() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
-  // Core City & Hazard State
-  const [currentCityId, setCurrentCityId] = useState('lucknow');
+  // Core City & Hazard State (never assume a city before GPS consent or user selection)
+  const [currentCityId, setCurrentCityId] = useState(null);
   const [disasterType, setDisasterType] = useState('auto');
   const [isCivilianMode, setIsCivilianMode] = useState(false);
   const [wsStatus, setWsStatus] = useState('disconnected');
@@ -190,9 +195,9 @@ export default function App() {
   const [realtimeTick, setRealtimeTick] = useState(0);
   const [liveCrewDispatch, setLiveCrewDispatch] = useState(null);
 
-  // Selected Territory & Endpoints (both originNodeId and destNodeId default to null until user selects)
-  const [selectedState, setSelectedState] = useState('Uttar Pradesh');
-  const [selectedDistrict, setSelectedDistrict] = useState('Lucknow');
+  // Selected Territory & Endpoints (all default to empty/null until GPS or user selection)
+  const [selectedState, setSelectedState] = useState('');
+  const [selectedDistrict, setSelectedDistrict] = useState('');
   const [originNodeId, setOriginNodeId] = useState(null);
   const [destNodeId, setDestNodeId] = useState(null);
   const [customRouteEndpoints, setCustomRouteEndpoints] = useState(null);
@@ -214,7 +219,7 @@ export default function App() {
   const [hospitals, setHospitals] = useState([]);
   const [fleet, setFleet] = useState([]);
   const [incidents, setIncidents] = useState([]);
-  const [mapCenter, setMapCenter] = useState([80.9462, 26.8467]);
+  const [mapCenter, setMapCenter] = useState(null);
 
   // Modals & Telemetry
 
@@ -224,8 +229,21 @@ export default function App() {
   const [isReportOpen, setIsReportOpen] = useState(false);
   const [vehicleLivePos, setVehicleLivePos] = useState(null);
   const [userGpsCoords, setUserGpsCoords] = useState(null);
+  const [userGpsMeta, setUserGpsMeta] = useState(null);
   const [gpsBanner, setGpsBanner] = useState(null);
   const [selectedIncident, setSelectedIncident] = useState(null);
+
+  useEffect(() => {
+    return subscribeGeolocationPermission((permState) => {
+      if (permState === 'denied') {
+        setUserGpsMeta((prev) => ({
+          ...(prev || {}),
+          state: 'denied',
+          quality: classifyGpsQuality({ state: 'denied' }),
+        }));
+      }
+    });
+  }, []);
 
   const statesList = useMemo(() => {
     return Array.from(new Set(Object.values(NETWORK_NODES).map((n) => n.state)));
@@ -330,8 +348,24 @@ export default function App() {
     setGpsBanner({ ok: true, text: 'Acquiring live device GPS location...' });
     try {
       const { pos, mode } = await getDevicePosition();
-      const { latitude, longitude, accuracy } = pos.coords;
+      const { latitude, longitude, accuracy, heading, speed } = pos.coords;
+      const quality = classifyGpsQuality({
+        accuracy_m: accuracy,
+        timestamp: pos.timestamp || Date.now(),
+        mode,
+        state: 'locked',
+      });
       setUserGpsCoords([longitude, latitude]);
+      setUserGpsMeta({
+        accuracy_m: accuracy != null ? Math.round(accuracy) : null,
+        heading: heading != null && Number.isFinite(heading) ? heading : null,
+        speed_mps: speed != null && Number.isFinite(speed) ? speed : null,
+        mode,
+        state: 'locked',
+        updated_at: new Date(pos.timestamp || Date.now()).toISOString(),
+        error: null,
+        quality,
+      });
       setMapCenter([longitude, latitude]);
 
       let nearest = null;
@@ -355,17 +389,29 @@ export default function App() {
         syncRegionFromStart({ lat: latitude, lon: longitude });
       }
       setGpsBanner({
-        ok: true,
-        text: `GPS Locked (${mode === 'network_fallback' ? 'Wi-Fi/Network' : 'High Accuracy'}): ${latitude.toFixed(5)}, ${longitude.toFixed(5)}${accuracy ? ` (±${Math.round(accuracy)}m)` : ''}`,
+        ok: !quality.isWeak,
+        text: `GPS Locked (${mode === 'network_fallback' ? 'Wi-Fi/Network' : quality.level === 'weak' ? 'Weak Signal' : 'High Accuracy'}): ${latitude.toFixed(5)}, ${longitude.toFixed(5)}${accuracy ? ` (±${Math.round(accuracy)}m)` : ''}${quality.isWeak ? ' — signal is weak, move outdoors for better accuracy.' : ''}`,
       });
-      setTimeout(() => setGpsBanner(null), 6000);
+      setTimeout(() => setGpsBanner(null), 6500);
       return true;
     } catch (err) {
+      const quality = classifyGpsQuality({ state: err.state || 'unavailable' });
+      setUserGpsMeta({
+        accuracy_m: null,
+        heading: null,
+        speed_mps: null,
+        mode: null,
+        state: err.state || 'unavailable',
+        updated_at: new Date().toISOString(),
+        error: err.message || 'Could not determine your GPS location.',
+        recovery: err.recovery || null,
+        quality,
+      });
       setGpsBanner({
         ok: false,
-        text: err.message || 'Could not determine your GPS location. Check browser/OS Location permissions.',
+        text: `${err.message || 'Could not determine your GPS location.'}${err.recovery ? ` ${err.recovery}` : ''}`,
       });
-      setTimeout(() => setGpsBanner(null), 7000);
+      setTimeout(() => setGpsBanner(null), 9000);
     }
   };
 
@@ -482,6 +528,7 @@ export default function App() {
 
   // Real-time WebSocket Connection & Event Listeners
   useEffect(() => {
+    if (!currentCityId) return undefined;
     const sess = api.getSession();
     realtimeClient.connect({ token: sess?.access_token || null, regionId: currentCityId });
 
@@ -576,6 +623,7 @@ export default function App() {
     setDestNodeId(null);
     setCustomRouteEndpoints(null);
     setRouteData(null);
+    clearOfflineCheckinQueue();
     handleSelectView('login');
   };
 
@@ -601,49 +649,69 @@ export default function App() {
   const opsRule = OPS_MODULES.find((m) => m.id === activeView);
   const isOpsRestricted = opsRule && !opsRule.roles.includes(userRole);
 
+  const [shareWarning, setShareWarning] = useState('');
+  const [shareLastSentAt, setShareLastSentAt] = useState(null);
+  const [shareExpiredNotice, setShareExpiredNotice] = useState(false);
+  const [shareClockMs, setShareClockMs] = useState(() => Date.now());
+
   // Sharing follows explicit consent, independently of the current screen.
   useEffect(() => {
     const { shareId, expires, revokeError } = activeTrip;
     if (!shareId || revokeError || !expires) return;
-    const timeout = setTimeout(() => setActiveTrip(prev =>
-      prev.shareId === shareId ? { ...prev, shareId: null, expires: null } : prev
-    ), Math.max(0, expires - Date.now()));
+    const tick = setInterval(() => setShareClockMs(Date.now()), 30000);
+    const timeout = setTimeout(() => {
+      setShareExpiredNotice(true);
+      setShareWarning('');
+      setShareLastSentAt(null);
+      setActiveTrip((prev) =>
+        prev.shareId === shareId ? { ...prev, shareId: null, expires: null, revokeError: null } : prev
+      );
+    }, Math.max(0, expires - Date.now()));
     let busy = false;
     const stop = watchDevicePosition(async ({ coords, timestamp }) => {
       if (busy || Date.now() >= expires || Date.now() - timestamp > 30000) return;
       busy = true;
       try {
-        await api.updateFamilyShare(shareId, {
+        const res = await api.updateFamilyShare(shareId, {
           lat: coords.latitude, lon: coords.longitude, accuracy_m: coords.accuracy, active: true
         });
-        setShareWarning('');
-      } catch {
-        setShareWarning('Sharing update failed. Check your connection.');
+        if (res?.success === false) {
+          setShareWarning(t(lang, 'share_update_failed'));
+        } else {
+          setShareLastSentAt(Date.now());
+          setShareWarning('');
+        }
+      } catch (err) {
+        const kind = classifyShareError(err, { isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true });
+        setShareWarning(kind === 'timeout' ? t(lang, 'share_update_timeout') : t(lang, 'share_update_failed'));
       } finally { busy = false; }
-    }, () => setShareWarning('Sharing paused. Check GPS permission.'));
-    return () => { clearTimeout(timeout); stop(); };
-  }, [activeTrip.shareId, activeTrip.expires, activeTrip.revokeError]);
-  const [shareWarning, setShareWarning] = useState('');
+    }, () => setShareWarning(t(lang, 'share_paused_gps')));
+    return () => { clearTimeout(timeout); clearInterval(tick); stop(); };
+  }, [activeTrip.shareId, activeTrip.expires, activeTrip.revokeError, lang]);
   const handleEndTrip = useCallback(async (shareOnly = false) => {
     if (activeTrip?.shareId) {
       try {
         const res = await api.revokeFamilyShare(activeTrip.shareId);
         if (!res?.revoked && !res?.success) {
-          setActiveTrip((prev) => ({ ...prev, active: false, revokeError: 'Could not confirm server-side stop. Please retry.' }));
-          return { ok: false, error: 'Could not confirm server-side stop.' };
+          const msg = t(lang, 'share_stop_failed');
+          setActiveTrip((prev) => ({ ...prev, active: false, revokeError: msg }));
+          return { ok: false, error: msg };
         }
       } catch {
-        setActiveTrip((prev) => ({ ...prev, active: false, revokeError: 'Network error stopping share link. Retry when online.' }));
-        return { ok: false, error: 'Network error stopping share link.' };
+        const msg = t(lang, 'share_stop_failed');
+        setActiveTrip((prev) => ({ ...prev, active: false, revokeError: msg }));
+        return { ok: false, error: msg };
       }
     }
     setShareWarning('');
+    setShareLastSentAt(null);
+    setShareExpiredNotice(false);
     setActiveTrip(prev => ({
       active: shareOnly && prev.active, startedAt: shareOnly ? prev.startedAt : null,
       shareId: null, expires: null, revokeError: null
     }));
     return { ok: true };
-  }, [activeTrip?.shareId]);
+  }, [activeTrip?.shareId, lang]);
 
   // 1. Splash Screen (~3 seconds -> Guest Home Map)
   if (showSplash) {
@@ -663,6 +731,7 @@ export default function App() {
     return (
       <FamilyShareViewer
         token={shareToken}
+        lang={lang}
         onBackHome={(sharedCoords) => {
           if (Array.isArray(sharedCoords) && sharedCoords.length >= 2) {
             setMapCenter(sharedCoords);
@@ -685,6 +754,9 @@ export default function App() {
       <>
         <AuthPage
           onAuthComplete={(session,business) => {
+            if (currentUser?.user_id !== session.user?.user_id) {
+              clearOfflineCheckinQueue();
+            }
             if (activeTrip.shareId && currentUser?.user_id !== session.user?.user_id) {
               handleEndTrip().then(result => {
                 if (!result.ok) window.alert('Location sharing paused. The previous link may still show the last location until expiry.');
@@ -710,6 +782,7 @@ export default function App() {
           userGpsCoords={userGpsCoords}
           regionCenter={mapCenter}
           operatingMode={operatingMode}
+          lang={lang}
           onReportSubmitted={loadCityData}
         />
       </>
@@ -735,10 +808,43 @@ export default function App() {
         incidentsCount={selectAlerts({ incidents, district: selectedDistrict, operatingMode }).totalCount}
       />
 
-      {activeTrip.shareId && <div role="status" className="text-xs text-center p-2 bg-orange-50">
-        {activeTrip.revokeError || shareWarning || 'Family sharing enabled while this app is active.'}
-        <button className="font-bold underline ml-3" onClick={() => handleEndTrip(true)}>Stop sharing</button>
-      </div>}
+      {activeTrip.shareId && (
+        <div role="status" className="text-xs text-center p-2 bg-orange-50 border-b border-orange-200 flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
+          <span className={activeTrip.revokeError || shareWarning ? 'font-semibold text-red-700' : 'text-[#202124]'}>
+            {activeTrip.revokeError || shareWarning || t(lang, 'share_banner_active')}
+          </span>
+          {activeTrip.expires && (
+            <span className="text-[#737373]">
+              ({formatRemainingTime(activeTrip.expires, shareClockMs, lang)})
+            </span>
+          )}
+          <span className="text-[#737373]">
+            {shareLastSentAt
+              ? `${t(lang, 'share_last_sent')}: ${new Date(shareLastSentAt).toLocaleTimeString()}`
+              : t(lang, 'share_not_sent_yet')}
+          </span>
+          <button
+            type="button"
+            className="font-bold underline text-red-700"
+            onClick={() => handleEndTrip(true)}
+          >
+            {activeTrip.revokeError ? t(lang, 'share_retry_stop_btn') : t(lang, 'share_stop_btn')}
+          </button>
+          {(activeTrip.revokeError || shareWarning) && (
+            <a href="tel:112" className="font-bold text-red-700 underline">
+              {t(lang, 'share_call_112')}
+            </a>
+          )}
+        </div>
+      )}
+      {!activeTrip.shareId && shareExpiredNotice && (
+        <div role="status" className="text-xs text-center p-2 bg-amber-50 border-b border-amber-200 flex items-center justify-center gap-3">
+          <span className="font-semibold text-amber-900">{t(lang, 'share_expired_notice')}</span>
+          <button type="button" className="underline text-[#737373]" onClick={() => setShareExpiredNotice(false)}>
+            {t(lang, 'sos_close')}
+          </button>
+        </div>
+      )}
       {gpsBanner && activeView !== 'home' && (
         <div
           className={`px-4 py-1.5 text-xs font-semibold flex items-center justify-between border-b ${
@@ -801,6 +907,7 @@ export default function App() {
           destNodeId={destNodeId}
           onSelectDest={setDestNodeId}
           userGpsCoords={userGpsCoords}
+          userGpsMeta={userGpsMeta}
           gpsBanner={gpsBanner}
           onGeolocate={handleGeolocate}
           disasterType={disasterType}
@@ -825,6 +932,7 @@ export default function App() {
           operatingMode={operatingMode}
           activeTrip={activeTrip}
           onResumeTrip={() => handleSelectView('route')}
+          onOpenRoadStatus={() => handleSelectView('road-status')}
           onOpenSOS={() => setIsSOSOpen(true)}
           initialTravelMode={customRouteEndpoints?.travelMode}
           previousPlan={customRouteEndpoints}
@@ -859,25 +967,49 @@ export default function App() {
           originName={originName}
           destName={destName}
           userGpsCoords={userGpsCoords}
+          userGpsMeta={userGpsMeta}
+          operatingMode={operatingMode}
+          onGeolocate={handleGeolocate}
           vehicleType={effectiveVehicleType}
           priority={priority}
-          onRecalculate={() => recalculateRoute()}
+          onRecalculate={(override = null) =>
+            recalculateRoute(
+              override && customRouteEndpoints
+                ? { ...customRouteEndpoints, ...override }
+                : override || undefined
+            )
+          }
           onBackToHome={() => handleSelectView('home')}
           onOpenReport={() => setIsReportOpen(true)}
           activeTrip={activeTrip}
+          shareLastSentAt={shareLastSentAt}
+          shareWarning={shareWarning}
           onStartTrip={(shareId = null) =>
             setActiveTrip(prev => ({ ...prev, active: true, startedAt: new Date().toISOString(), shareId }))
           }
-          onUpdateTripShare={(shareId, expires) =>
-            setActiveTrip((prev) => ({ ...prev, shareId, expires, revokeError: null }))
-          }
+          onUpdateTripShare={(shareId, expires) => {
+            setShareExpiredNotice(false);
+            setShareLastSentAt(Date.now());
+            setShareWarning('');
+            setActiveTrip((prev) => ({ ...prev, shareId, expires, revokeError: null }));
+          }}
           onEndTrip={handleEndTrip}
+        />
+      )}
+
+      {/* 4b. Road Segment Status ("Is my road safe?") */}
+      {!isOpsRestricted && activeView === 'road-status' && (
+        <RoadStatusView
+          lang={lang}
+          operatingMode={operatingMode}
+          onBackHome={() => handleSelectView('home')}
         />
       )}
 
       {/* 5. My Reports Page */}
       {!isOpsRestricted && activeView === 'reports' && (
         <MyReportsView onSelectCity={handleSelectCity}
+          currentUser={currentUser}
           lang={lang}
           currentCityId={currentCityId}
           selectedState={selectedState}
@@ -911,6 +1043,8 @@ export default function App() {
           onReportIncident={handleReportIncident}
           onFindRouteView={() => handleSelectView('home')}
           onOpenReportsView={() => handleSelectView('reports')}
+          onOpenRoadStatus={() => handleSelectView('road-status')}
+          lang={lang}
         />
       )}
 
@@ -1050,6 +1184,7 @@ export default function App() {
                   vehicleLivePos={vehicleLivePos}
                   userGpsCoords={userGpsCoords}
                   vehicleProfile={VEHICLE_PROFILES[vehicleType]}
+                  lang={lang}
                 />
 
                 {isCivilianMode && (
@@ -1065,9 +1200,9 @@ export default function App() {
                               },
                               assigned_hospital: {
                                 name: destName,
-                                beds_trauma_avail: 16,
-                                beds_icu_avail: 18,
-                                beds_general_avail: 72,
+                                beds_trauma_avail: 'Unknown',
+                                beds_icu_avail: 'Unknown',
+                                beds_general_avail: 'Unknown',
                               },
                               assigned_vehicle: {
                                 callsign: 'Verified Emergency Corridor',
@@ -1108,6 +1243,7 @@ export default function App() {
         userGpsCoords={userGpsCoords}
         regionCenter={mapCenter}
         operatingMode={operatingMode}
+        lang={lang}
         onReportSubmitted={loadCityData}
       />
 

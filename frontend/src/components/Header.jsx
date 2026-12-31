@@ -15,6 +15,7 @@ import {
   Crosshair,
   Globe,
   Building2,
+  Mountain,
 } from 'lucide-react';
 import { SUPPORTED_LANGUAGES, t } from '../api/i18n';
 import { deriveConnectivityStatus, formatDisplayName } from '../api/reportUtils';
@@ -48,6 +49,7 @@ export default function Header({
   const primaryTabs = [
     { id: 'home', label: 'Home', shortLabel: 'Home', icon: Home },
     { id: 'route', label: 'Route', shortLabel: 'Route', icon: Route },
+    { id: 'road-status', label: t(lang, 'nav_road_status'), shortLabel: t(lang, 'nav_road_status'), icon: Mountain },
     { id: 'reports', label: 'Reports', shortLabel: 'Report', icon: FileWarning },
     { id: 'alerts', label: 'Alerts', shortLabel: 'Alerts', icon: Bell, badge: incidentsCount > 0 ? incidentsCount : null },
     { id: 'nearby', label: 'Nearby', shortLabel: 'Nearby', icon: Building2 },

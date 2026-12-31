@@ -19,7 +19,7 @@ export default function TacticalSidebar({
   statesList = [],
   selectedState = 'Uttar Pradesh',
   onSelectState,
-  selectedDistrict = 'Lucknow',
+  selectedDistrict = '',
   districtsList = [],
   onSelectDistrict,
   nodes = [],

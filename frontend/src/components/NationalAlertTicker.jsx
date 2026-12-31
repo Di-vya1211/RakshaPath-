@@ -3,7 +3,7 @@ import { CloudRain, Radio } from 'lucide-react';
 import { api } from '../api/client';
 import { formatTimestamp } from '../api/reportUtils';
 
-export default function NationalAlertTicker({ currentRegion = 'lucknow', disasterType = 'flood' }) {
+export default function NationalAlertTicker({ currentRegion = null, disasterType = 'flood' }) {
   const [liveWeather, setLiveWeather] = useState(null);
   const [routeAlerts, setRouteAlerts] = useState([]);
   const [backendOnline, setBackendOnline] = useState(false);

@@ -41,7 +41,7 @@ test('separate accounts, no bypass, staff records, stale state and private closu
  const {run}=fixture();
  const {code}=await run('owner','create',{name:'Team'});
  await run('other','create',{name:'Separate'});
- for(const role of ['citizen','field_crew','dispatcher','commander','admin','driver']){
+ for(const role of ['citizen','field_crew','dispatcher','commander','district_officer','admin','driver']){
   await run(role,'join',{code});
   if(role!=='citizen')await assert.rejects(run('owner','assign',{member:role,role}));
   await run('owner','assign',{member:role,role,checked:'yes',staffId:role});
@@ -73,7 +73,8 @@ test('separate accounts, no bypass, staff records, stale state and private closu
  await review('dispatcher','Dispatch verified',6);
  await review('commander','Approved',7);
  await review('field_crew','Work completed',8);
- await review('admin','Resolved',9);
- for(const r of ['citizen','owner','field_crew','dispatcher','commander','admin'])assert.equal((await run(r,'get')).reports[0].status,'Resolved');
+ await assert.rejects(review('admin','Resolved',9));
+ await review('district_officer','Resolved',9);
+ for(const r of ['citizen','owner','field_crew','dispatcher','commander','district_officer','admin'])assert.equal((await run(r,'get')).reports[0].status,'Resolved');
  assert.equal((await run('driver','get')).reports.length,0);
 });

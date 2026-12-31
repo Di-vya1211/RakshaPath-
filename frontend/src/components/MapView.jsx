@@ -13,11 +13,38 @@ import {
   Info,
   MapPin,
   Satellite,
-  Map as MapIcon
+  Map as MapIcon,
+  Crosshair
 } from 'lucide-react';
 import { getRouteLegend, getRouteState } from '../api/reportUtils';
+import { t } from '../api/i18n';
+import { resolveHospitalCapacity } from '../api/facilityStatus.mjs';
 
 import Fallback2DMap from './Fallback2DMap';
+
+function createAccuracyCirclePolygon([lon, lat], radiusMeters = 20, steps = 40) {
+  if (!Number.isFinite(lon) || !Number.isFinite(lat) || !Number.isFinite(radiusMeters) || radiusMeters <= 0) {
+    return { type: 'FeatureCollection', features: [] };
+  }
+  const clampedR = Math.min(Math.max(radiusMeters, 5), 5000);
+  const km = clampedR / 1000;
+  const latDeg = km / 110.574;
+  const lonDeg = km / (111.32 * Math.max(0.01, Math.cos((lat * Math.PI) / 180)));
+  const coords = [];
+  for (let i = 0; i <= steps; i++) {
+    const angle = (i / steps) * Math.PI * 2;
+    coords.push([lon + Math.cos(angle) * lonDeg, lat + Math.sin(angle) * latDeg]);
+  }
+  return {
+    type: 'FeatureCollection',
+    features: [
+      {
+        type: 'Feature',
+        geometry: { type: 'Polygon', coordinates: [coords] },
+      },
+    ],
+  };
+}
 
 export function isWebGL2Supported() {
   try {
@@ -48,8 +75,10 @@ if (maplibregl.setWorkerUrl) {
   maplibregl.setWorkerUrl(maplibreWorkerUrl);
 }
 
+const NEUTRAL_INDIA_CENTER = [78.9629, 20.5937];
+
 export default function MapView({
-  regionCenter = [80.9462, 26.8467],
+  regionCenter = null,
   routeData = null,
   hospitals = [],
   fleet = [],
@@ -62,13 +91,26 @@ export default function MapView({
   destName = 'Destination',
   vehicleLivePos = null,
   userGpsCoords = null,
+  userGpsMeta = null,
   vehicleProfile,
   highlightAlternative = false,
   fitToRegionOnly = false,
+  hasBottomBanner = false,
+  onRequestGps = null,
+  lang = 'en',
+  corridorGeoJson = null,
+  selectedSegmentId = null,
+  onSelectCorridorSegment = null,
 }) {
   const mapContainer = useRef(null);
   const map = useRef(null);
+  const lastRegionRef = useRef(regionCenter);
   const markersRef = useRef({ hospitals: [], fleet: [], incidents: [], endpoints: [], vehicleBeacon: null });
+  const onSelectCorridorSegmentRef = useRef(onSelectCorridorSegment);
+  const fittedCorridorKeyRef = useRef('');
+  useEffect(() => {
+    onSelectCorridorSegmentRef.current = onSelectCorridorSegment;
+  }, [onSelectCorridorSegment]);
   const [activePopupInfo, setActivePopupInfo] = useState(null);
   const [mapStyleMode, setMapStyleMode] = useState('street'); // 'street' | 'satellite'
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -130,8 +172,8 @@ export default function MapView({
           },
         ],
       },
-      center: regionCenter,
-      zoom: 12.5,
+      center: Array.isArray(regionCenter) ? regionCenter : NEUTRAL_INDIA_CENTER,
+      zoom: Array.isArray(regionCenter) ? 12.5 : 4.6,
       pitch: 10,
     });
 
@@ -192,6 +234,74 @@ export default function MapView({
           'line-opacity': 0.98,
         },
       });
+
+      // 3. Live GPS accuracy circle
+      map.current.addSource('gps-accuracy', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.current.addLayer({
+        id: 'gps-accuracy-fill',
+        type: 'fill',
+        source: 'gps-accuracy',
+        paint: {
+          'fill-color': '#0284C7',
+          'fill-opacity': 0.14,
+        },
+      });
+      map.current.addLayer({
+        id: 'gps-accuracy-outline',
+        type: 'line',
+        source: 'gps-accuracy',
+        paint: {
+          'line-color': '#0284C7',
+          'line-width': 1.5,
+          'line-opacity': 0.55,
+          'line-dasharray': [2, 2],
+        },
+      });
+
+      // 4. NH107 Corridor Preview Layer (read-only GeoJSON; never affects routing)
+      map.current.addSource('nh107-corridor', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.current.addLayer({
+        id: 'nh107-corridor-selected',
+        type: 'line',
+        source: 'nh107-corridor',
+        filter: ['==', ['get', 'segment_id'], ''],
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+          'line-width': 11,
+          'line-color': '#0EA5E9',
+          'line-opacity': 0.55,
+        },
+      });
+      map.current.addLayer({
+        id: 'nh107-corridor-line',
+        type: 'line',
+        source: 'nh107-corridor',
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+          'line-width': 5,
+          'line-color': ['coalesce', ['get', 'status_color'], '#6B7280'],
+          'line-opacity': 0.95,
+        },
+      });
+      map.current.on('click', 'nh107-corridor-line', (e) => {
+        const feat = e.features?.[0];
+        const segId = feat?.id || feat?.properties?.segment_id;
+        if (segId && onSelectCorridorSegmentRef.current) {
+          onSelectCorridorSegmentRef.current(String(segId));
+        }
+      });
+      map.current.on('mouseenter', 'nh107-corridor-line', () => {
+        if (map.current) map.current.getCanvas().style.cursor = 'pointer';
+      });
+      map.current.on('mouseleave', 'nh107-corridor-line', () => {
+        if (map.current) map.current.getCanvas().style.cursor = '';
+      });
     });
     } catch (err) {
       setMapError(err?.message || 'Unable to initialize interactive map.');
@@ -222,16 +332,22 @@ export default function MapView({
     }
   }, [mapStyleMode, highlightAlternative]);
 
-  // 3. Pan/FlyTo when regionCenter changes
+  // 3. Pan/FlyTo when regionCenter changes significantly (avoid snap-zooming on tiny GPS drift)
   useEffect(() => {
-    if (!map.current) return;
+    if (!map.current || !Array.isArray(regionCenter) || regionCenter.length < 2) return;
+    const prev = lastRegionRef.current;
+    const movedDeg = prev ? Math.hypot(regionCenter[0] - prev[0], regionCenter[1] - prev[1]) : Infinity;
+    lastRegionRef.current = regionCenter;
+    const hasActiveRoute = Boolean(routeData?.safe_corridor?.coordinates?.length > 1);
+    if (hasActiveRoute && !fitToRegionOnly && movedDeg < 0.05) return;
+    if (movedDeg < 0.001) return;
     map.current.flyTo({
       center: regionCenter,
-      zoom: 12.5,
+      zoom: fitToRegionOnly ? 12.2 : 12.5,
       essential: true,
-      duration: 1200
+      duration: 900,
     });
-  }, [regionCenter]);
+  }, [regionCenter, fitToRegionOnly, routeData?.safe_corridor?.coordinates?.length]);
 
   // 4. Update Routes (Safe Corridor & Naive Path)
   useEffect(() => {
@@ -242,9 +358,18 @@ export default function MapView({
     const isOutOfCoverage =
       Number(routeData?.straight_line_km || 0) > 50 ||
       Boolean(routeData?.out_of_coverage);
+    const isRouteBlocked = routeData?.safe_corridor?.is_fully_passable === false;
     if (map.current.getLayer('safe-corridor-line')) {
-      map.current.setPaintProperty('safe-corridor-line', 'line-color', isOutOfCoverage ? '#64748b' : '#F28C45');
-      map.current.setPaintProperty('safe-corridor-line', 'line-dasharray', isOutOfCoverage ? [4, 3] : [1, 0]);
+      map.current.setPaintProperty(
+        'safe-corridor-line',
+        'line-color',
+        isRouteBlocked ? '#DC2626' : isOutOfCoverage ? '#64748b' : '#F28C45'
+      );
+      map.current.setPaintProperty(
+        'safe-corridor-line',
+        'line-dasharray',
+        isOutOfCoverage || isRouteBlocked ? [4, 3] : [1, 0]
+      );
     }
 
     if (safeSrc && routeData?.safe_corridor?.coordinates) {
@@ -301,7 +426,21 @@ export default function MapView({
         console.error('FitBounds error:', e);
       }
     }
-  }, [routeData, originCoords, destCoords]);
+  }, [routeData, originCoords, destCoords, fitToRegionOnly, regionCenter]);
+
+  // 4b. Update GPS accuracy circle layer
+  useEffect(() => {
+    if (!map.current) return;
+    const accSrc = map.current.getSource('gps-accuracy');
+    if (!accSrc) return;
+    const gpsPoint = vehicleLivePos || userGpsCoords;
+    const accM = userGpsMeta?.accuracy_m;
+    if (gpsPoint && accM != null && Number.isFinite(Number(accM)) && Number(accM) > 5) {
+      accSrc.setData(createAccuracyCirclePolygon(gpsPoint, Number(accM)));
+    } else {
+      accSrc.setData({ type: 'FeatureCollection', features: [] });
+    }
+  }, [vehicleLivePos, userGpsCoords, userGpsMeta?.accuracy_m]);
 
   // 5. Update Live Vehicle GPS Beacon Marker
   useEffect(() => {
@@ -314,10 +453,20 @@ export default function MapView({
 
     if (vehicleLivePos) {
       const el = document.createElement('div');
-      el.className =
-        'flex items-center justify-center w-9 h-9 rounded-full bg-cyan-500 border-2 border-white shadow-2xl shadow-cyan-400 ring-4 ring-cyan-400/50 transform animate-pulse cursor-pointer';
-      const icon = vehicleProfile?.is_amphibious ? '🚤' : '🚑';
-      el.innerHTML = `<span style="font-size: 16px;">${icon}</span>`;
+      const heading = userGpsMeta?.heading;
+      const hasHeading = Number.isFinite(Number(heading)) && heading != null;
+      const isWeak = Boolean(userGpsMeta?.quality?.isWeak);
+      el.className = 'cursor-pointer';
+      const icon = vehicleProfile?.is_amphibious ? '🚤' : '🧭';
+      el.innerHTML = `<div class="relative flex items-center justify-center w-10 h-10 rounded-full ${
+        isWeak ? 'bg-amber-500 ring-amber-400/50' : 'bg-cyan-500 ring-cyan-400/50'
+      } border-2 border-white shadow-2xl ring-4">${
+        hasHeading
+          ? `<div style="position:absolute;top:-7px;left:50%;transform:translateX(-50%) rotate(${Math.round(
+              Number(heading)
+            )}deg);transform-origin:50% 27px;width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:8px solid #0284C7;"></div>`
+          : ''
+      }<span style="font-size: 16px;">${icon}</span></div>`;
 
       const beaconMarker = new maplibregl.Marker({ element: el })
         .setLngLat(vehicleLivePos)
@@ -325,7 +474,7 @@ export default function MapView({
 
       markersRef.current.vehicleBeacon = beaconMarker;
     }
-  }, [vehicleLivePos, vehicleProfile]);
+  }, [vehicleLivePos, vehicleProfile, userGpsMeta?.heading, userGpsMeta?.quality?.isWeak]);
 
   // 6. Update Static Markers (Hospitals, Fleet, Incidents, Endpoints)
   useEffect(() => {
@@ -364,14 +513,29 @@ export default function MapView({
         'flex items-center justify-center w-8 h-8 rounded-full bg-slate-900 border-2 border-emerald-400 text-emerald-400 font-bold shadow-lg shadow-emerald-950/60 cursor-pointer transform hover:scale-110 transition-transform';
       el.innerHTML = `<span style="font-size: 15px;">🏥</span>`;
 
+      const hc = resolveHospitalCapacity(h, Date.now(), lang);
+      const badgeText = hc.isDemo
+        ? t(lang, 'fac_demo_badge')
+        : hc.isExpired
+        ? t(lang, 'fac_expired_badge')
+        : hc.isVerifiedLive
+        ? t(lang, 'fac_live_hmis')
+        : t(lang, 'fac_unknown');
       const popup = new maplibregl.Popup({ offset: 15, closeButton: false }).setHTML(`
-        <div style="background:#0f172a; color:#f8fafc; padding:10px 14px; border-radius:10px; border:1px solid #1e293b; font-family:sans-serif; min-width:200px;">
-          <div style="font-weight:700; font-size:13px; color:#34d399; margin-bottom:4px;">${h.name}</div>
-          <div style="font-size:11px; color:#94a3b8; margin-bottom:6px;">Emergency Relief & Medical Hub</div>
-          <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px; font-size:11px;">
-            <div style="background:#1e293b; padding:4px 6px; border-radius:4px;">Trauma Beds: <b style="color:#38bdf8;">${h.bed_availability_verified && Number.isInteger(h.beds_trauma_avail) ? h.beds_trauma_avail : 'Unknown'}</b></div>
-            <div style="background:#1e293b; padding:4px 6px; border-radius:4px;">ICU Beds: <b style="color:#a78bfa;">${h.bed_availability_verified && Number.isInteger(h.beds_icu_avail) ? h.beds_icu_avail : 'Unknown'}</b></div>
-            <div style="background:#1e293b; padding:4px 6px; border-radius:4px; grid-column:span 2;">General Beds: <b style="color:#4ade80;">${h.bed_availability_verified && Number.isInteger(h.beds_general_avail) ? h.beds_general_avail : 'Unknown'}</b></div>
+        <div style="background:#0f172a; color:#f8fafc; padding:10px 14px; border-radius:10px; border:1px solid #1e293b; font-family:sans-serif; min-width:220px;">
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:4px;">
+            <span style="font-weight:700; font-size:13px; color:#34d399;">${h.name}</span>
+            <span style="font-size:9px; font-weight:800; background:${hc.isVerifiedLive ? '#065f46' : '#78350f'}; color:${hc.isVerifiedLive ? '#d1fae5' : '#fde68a'}; padding:2px 6px; border-radius:6px; white-space:nowrap;">${badgeText}</span>
+          </div>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px; font-size:11px; margin-bottom:6px;">
+            <div style="background:#1e293b; padding:4px 6px; border-radius:4px;">${t(lang, 'fac_trauma')}: <b style="color:#38bdf8;">${hc.bedsTrauma}</b></div>
+            <div style="background:#1e293b; padding:4px 6px; border-radius:4px;">${t(lang, 'fac_icu')}: <b style="color:#a78bfa;">${hc.bedsIcu}</b></div>
+            <div style="background:#1e293b; padding:4px 6px; border-radius:4px; grid-column:span 2;">${t(lang, 'fac_general')}: <b style="color:#4ade80;">${hc.bedsGeneral}</b></div>
+          </div>
+          <div style="font-size:10px; color:#cbd5e1; line-height:1.35;">
+            <div>${t(lang, 'fac_source')}: <b>${hc.sourceLabel}</b></div>
+            <div>${t(lang, 'fac_last_updated')}: <b>${hc.lastUpdatedLabel}</b></div>
+            <div style="color:#fde68a; margin-top:3px;">${t(lang, 'fac_call_to_confirm')}</div>
           </div>
         </div>
       `);
@@ -444,24 +608,31 @@ export default function MapView({
       };
       const meta = colorMap[riskCat] || colorMap.GREY;
 
-      el.className = `relative flex items-center justify-center w-7 h-7 rounded-full text-white font-bold cursor-pointer transition-transform border border-white shadow ${
-        isSelected ? 'scale-125 ring-4 ring-cyan-400' : 'hover:scale-110'
-      }`;
-      el.style.backgroundColor = meta.bg;
+      el.className = 'cursor-pointer';
       el.title = `${meta.label}: ${inc.title || inc.incident_type || 'Hazard'}`;
       el.innerHTML = `
-        <span style="font-size: 11px; line-height:1;">${meta.sym}</span>
-        ${riskCat === 'RED' ? '<div class="absolute inset-0 rounded-full animate-ping opacity-75" style="background-color:#DC2626;"></div>' : ''}
+        <div class="relative flex items-center justify-center w-7 h-7 rounded-full text-white font-bold transition-transform border border-white shadow ${
+          isSelected ? 'scale-125 ring-4 ring-cyan-400' : 'hover:scale-110'
+        }" style="background-color:${meta.bg};">
+          <span style="font-size: 11px; line-height:1;">${meta.sym}</span>
+          ${riskCat === 'RED' ? '<div class="absolute inset-0 rounded-full animate-ping opacity-75" style="background-color:#DC2626;"></div>' : ''}
+        </div>
       `;
 
-      const srcName = inc.source_name || inc.source_id || (inc.is_synthetic ? 'Simulation' : 'Citizen / Field Report');
-      const verStatus = inc.verification_status || inc.status || 'Reported';
+      const srcName = inc.is_demo
+        ? 'DEMO DATA (not live)'
+        : inc.source_name || inc.source_id || (inc.is_synthetic ? 'Simulation' : 'Citizen / Field Report');
+      const isClosedRoad =
+        inc.hazard_type === 'road_closed' ||
+        inc.is_blocked ||
+        String(inc.title || '').toLowerCase().includes('closed');
+      const verStatus = inc.is_demo ? 'DEMO' : inc.verification_status || inc.status || 'Reported';
       const obsTime = inc.observed_at || inc.created_at ? new Date(inc.observed_at || inc.created_at).toLocaleString() : 'Unknown';
       const popup = new maplibregl.Popup({ offset: 12, closeButton: false }).setHTML(`
         <div style="background:#0f172a; color:#f8fafc; padding:10px 12px; border-radius:10px; border:1px solid #1e293b; font-size:11px; min-width:210px; max-width:260px;">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
-            <span style="font-weight:800; color:${meta.bg};">${meta.sym} ${riskCat}</span>
-            <span style="font-size:10px; background:#1e293b; padding:2px 6px; border-radius:99px; color:#cbd5e1;">${verStatus}</span>
+            <span style="font-weight:800; color:${meta.bg};">${meta.sym} ${isClosedRoad ? 'ROAD CLOSED' : riskCat}</span>
+            <span style="font-size:10px; background:${inc.is_demo ? '#78350f' : '#1e293b'}; padding:2px 6px; border-radius:99px; color:${inc.is_demo ? '#fde68a' : '#cbd5e1'};">${verStatus}</span>
           </div>
           <div style="font-weight:700; color:#f8fafc; margin-top:4px; font-size:12px;">${inc.title || inc.incident_type || 'Hazard'}</div>
           <div style="font-size:10px; color:#94a3b8; margin-top:2px;">Road: ${inc.affected_road || 'Local corridor'} • (${Number(inc.lat).toFixed(4)}, ${Number(inc.lon).toFixed(4)})</div>
@@ -524,7 +695,63 @@ export default function MapView({
         .addTo(map.current);
       markersRef.current.endpoints.push(gpsMarker);
     }
-  }, [hospitals, fleet, incidents, selectedIncident, originCoords, destCoords, userGpsCoords]);
+  }, [hospitals, fleet, incidents, selectedIncident, originCoords, destCoords, userGpsCoords, riskFilter, onSelectIncident, lang]);
+
+  // 6b. Update NH107 Corridor Preview GeoJSON Layer & Selection Highlight
+  useEffect(() => {
+    const m = map.current;
+    if (!m) return;
+    const apply = () => {
+      const src = m.getSource('nh107-corridor');
+      if (!src) return;
+      const fc =
+        corridorGeoJson && Array.isArray(corridorGeoJson.features)
+          ? { type: 'FeatureCollection', features: corridorGeoJson.features }
+          : { type: 'FeatureCollection', features: [] };
+      src.setData(fc);
+      if (m.getLayer('nh107-corridor-selected')) {
+        m.setFilter('nh107-corridor-selected', ['==', ['get', 'segment_id'], selectedSegmentId || '']);
+      }
+      if (fc.features.length > 0) {
+        const key = `${fc.features.length}:${fc.features[0]?.id || ''}`;
+        if (fittedCorridorKeyRef.current !== key) {
+          fittedCorridorKeyRef.current = key;
+          const bounds = new maplibregl.LngLatBounds();
+          let added = false;
+          fc.features.forEach((f) => {
+            (f.geometry?.coordinates || []).forEach((pt) => {
+              if (Array.isArray(pt) && pt.length >= 2 && Number.isFinite(pt[0]) && Number.isFinite(pt[1])) {
+                bounds.extend([pt[0], pt[1]]);
+                added = true;
+              }
+            });
+          });
+          if (added) {
+            try {
+              m.fitBounds(bounds, { padding: 36, maxZoom: 13, duration: 500 });
+            } catch { /* ignore fit errors on unmount */ }
+          }
+        }
+      }
+    };
+    if (m.isStyleLoaded()) {
+      apply();
+      return undefined;
+    }
+    m.once('load', apply);
+    return () => {
+      try { m.off('load', apply); } catch { /* ignore */ }
+    };
+  }, [corridorGeoJson, selectedSegmentId, retryNonce]);
+
+  const handleRecenterGps = () => {
+    const target = vehicleLivePos || userGpsCoords;
+    if (target && map.current) {
+      map.current.flyTo({ center: target, zoom: 15, essential: true, duration: 700 });
+    } else if (onRequestGps) {
+      onRequestGps();
+    }
+  };
 
   // Fullscreen toggle
   const toggleFullscreen = () => {
@@ -559,6 +786,8 @@ export default function MapView({
         originName={originName}
         destName={destName}
         userGpsCoords={userGpsCoords}
+        userGpsMeta={userGpsMeta}
+        vehicleId={vehicleProfile?.id || 'car'}
         mapError={mapError}
         onRetry={handleRetryMap}
       />
@@ -578,6 +807,8 @@ export default function MapView({
           originName={originName}
           destName={destName}
           userGpsCoords={userGpsCoords}
+          userGpsMeta={userGpsMeta}
+          vehicleId={vehicleProfile?.id || 'car'}
           mapError={errMsg}
           onRetry={() => {
             resetBoundary();
@@ -633,12 +864,47 @@ export default function MapView({
         {/* Fullscreen Button */}
         <button
           onClick={toggleFullscreen}
-          className="p-2 bg-white/95 backdrop-blur-md border border-[#F0E5DD] hover:bg-[#FFF9F5] rounded-xl text-[#202124] shadow-md transition"
+          className="min-w-[40px] min-h-[40px] flex items-center justify-center p-2 bg-white/95 backdrop-blur-md border border-[#F0E5DD] hover:bg-[#FFF9F5] rounded-xl text-[#202124] shadow-md transition"
           title={isFullscreen ? 'Exit Fullscreen' : 'View Fullscreen Map'}
+          aria-label={isFullscreen ? 'Exit Fullscreen' : 'View Fullscreen Map'}
         >
           {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
         </button>
       </div>
+
+      {/* Bottom-Right GPS Signal Badge & Re-center Button (44px mobile touch target) */}
+      {(userGpsCoords || vehicleLivePos || onRequestGps) && (
+        <div
+          className={`absolute ${
+            hasBottomBanner ? 'bottom-28 sm:bottom-24' : 'bottom-16 sm:bottom-24'
+          } right-3 z-10 flex flex-col items-end gap-1.5 select-none`}
+        >
+          {userGpsMeta?.quality?.label && (
+            <div
+              className={`px-2.5 py-1 rounded-full border text-[10px] font-bold shadow-sm backdrop-blur-md ${
+                userGpsMeta.quality.level === 'good'
+                  ? 'bg-emerald-50/95 text-emerald-800 border-emerald-200'
+                  : userGpsMeta.quality.level === 'fair'
+                  ? 'bg-sky-50/95 text-sky-800 border-sky-200'
+                  : userGpsMeta.quality.level === 'denied'
+                  ? 'bg-red-50/95 text-red-800 border-red-200'
+                  : 'bg-amber-50/95 text-amber-900 border-amber-200'
+              }`}
+            >
+              {userGpsMeta.quality.label}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={handleRecenterGps}
+            className="w-11 h-11 rounded-full bg-white/95 hover:bg-[#FCE9DD] border border-[#F0E5DD] text-[#0369A1] shadow-lg flex items-center justify-center transition active:scale-95"
+            title={userGpsCoords || vehicleLivePos ? 'Re-center on my GPS' : 'Enable GPS'}
+            aria-label={userGpsCoords || vehicleLivePos ? 'Re-center on my GPS' : 'Enable GPS'}
+          >
+            <Crosshair className="w-5 h-5" />
+          </button>
+        </div>
+      )}
 
       {/* Compact Clean 5-Colour Risk Map Legend (Accessible on Desktop & Mobile) */}
       {(() => {
@@ -648,11 +914,15 @@ export default function MapView({
             <button
               type="button"
               onClick={() => setShowMobileLegend((v) => !v)}
-              className="sm:hidden absolute bottom-3 left-3 z-10 px-2.5 py-1.5 rounded-xl bg-white/95 border border-[#F0E5DD] shadow text-[10px] font-bold text-[#202124]"
+              className={`sm:hidden absolute ${
+                hasBottomBanner ? 'bottom-28' : 'bottom-3'
+              } left-3 z-10 min-h-[36px] px-3 py-1.5 rounded-xl bg-white/95 border border-[#F0E5DD] shadow text-[10px] font-bold text-[#202124]`}
             >
               {showMobileLegend ? 'Hide Risk Legend' : 'Risk Legend'}
             </button>
-            <div className={`${showMobileLegend ? 'block' : 'hidden'} sm:block absolute bottom-12 sm:bottom-4 left-3 sm:left-4 z-10 bg-white/95 backdrop-blur-md border border-[#F0E5DD] rounded-2xl p-3 shadow-md text-[#202124] text-xs select-none max-w-[270px]`}>
+            <div className={`${showMobileLegend ? 'block' : 'hidden'} sm:block absolute ${
+              hasBottomBanner ? 'bottom-40 sm:bottom-4' : 'bottom-14 sm:bottom-4'
+            } left-3 sm:left-4 z-10 bg-white/95 backdrop-blur-md border border-[#F0E5DD] rounded-2xl p-3 shadow-md text-[#202124] text-xs select-none max-w-[270px]`}>
               <div className="space-y-1.5">
                 <div className="flex items-center gap-2">
                   <span

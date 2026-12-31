@@ -23,6 +23,7 @@ export default function CollaborativeCommandPanel({
   onRefreshIncidents = () => {},
   realtimeTick = 0,
   currentUser = null,
+  lang = 'en',
 }) {
   const [subTab, setSubTab] = useState('queue'); // 'queue' | 'reopt' | 'reports' | 'alerts' | 'feed'
   const [cmdState, setCmdState] = useState({
@@ -55,7 +56,7 @@ export default function CollaborativeCommandPanel({
 
   const showToast = (msg, ok = true) => {
     setToast({ msg, ok });
-    setTimeout(() => setToast(null), 3500);
+    setTimeout(() => setToast(null), ok ? 3500 : 6000);
   };
 
   const ensureAuth = async () => {
@@ -160,7 +161,16 @@ export default function CollaborativeCommandPanel({
       showToast(`Report ${repId} marked ${status}${res.ml_sample_recorded ? ' (+ML feedback logged)' : ''}`);
       await loadAll();
     } catch (err) {
-      showToast(err.message || 'Verification failed', false);
+      if (err?.status === 409) {
+        const detail = err?.data?.detail || err?.message || '';
+        const prefix =
+          lang === 'hi'
+            ? 'अभी सत्यापित नहीं कर सकते (409): पहले पिछला चरण पूरा करें।'
+            : 'Cannot verify yet (409): complete the earlier workflow stage first.';
+        showToast(detail ? `${prefix} ${detail}` : prefix, false);
+      } else {
+        showToast(err.message || (lang === 'hi' ? 'सत्यापन विफल रहा' : 'Verification failed'), false);
+      }
     } finally {
       setBusyId(null);
     }

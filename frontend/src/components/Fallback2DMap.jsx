@@ -13,7 +13,7 @@ const risk = {
 };
 
 export default function Fallback2DMap({
-  regionCenter = [80.9462, 26.8467],
+  regionCenter = [78.9629, 20.5937],
   routeData = null,
   hospitals = [],
   incidents = [],
@@ -22,6 +22,8 @@ export default function Fallback2DMap({
   originName = 'Origin',
   destName = 'Destination',
   userGpsCoords = null,
+  userGpsMeta = null,
+  vehicleId = 'car',
   mapError = 'Interactive 3D/WebGL2 map is unavailable on this device.',
   onRetry = () => {},
 }) {
@@ -77,8 +79,15 @@ export default function Fallback2DMap({
       .map((c) => project(c).join(','))
       .join(' ');
 
-  const routeState = getRouteState(routeData);
-  const steps = routeData?.turn_by_turn || routeData?.instructions || routeData?.steps || [];
+  const routeState = getRouteState(routeData, vehicleId);
+  const steps =
+    routeData?.safe_corridor?.segments ||
+    routeData?.turn_by_turn ||
+    routeData?.instructions ||
+    routeData?.steps ||
+    [];
+  const displayDistKm = routeData?.safe_corridor?.total_distance_km ?? routeData?.safe_distance_km ?? null;
+  const displayEta = getDisplayEta(routeData, vehicleId);
 
   return (
     <div className="w-full h-full flex flex-col bg-[#FFF9F5] border border-[#F0E5DD] overflow-y-auto">
@@ -197,13 +206,19 @@ export default function Fallback2DMap({
           <div className="flex items-center justify-between font-bold text-[#202124]">
             <span className="flex items-center gap-1.5">
               <Navigation className="w-3.5 h-3.5 text-[#F28C45]" />
-              Text Route Summary ({routeState === 'blocked' ? 'Blocked' : routeState === 'caution' ? 'Caution' : 'Recommended'})
+              Text Route Summary ({routeState.code === 'blocked' ? 'Blocked' : routeState.code === 'caution' ? 'Caution' : 'Recommended'})
             </span>
             <span className="font-mono text-[#E87532]">
-              {routeData.safe_distance_km != null ? `${Number(routeData.safe_distance_km).toFixed(1)} km` : ''}{' '}
-              {getDisplayEta(routeData) ? `• ${getDisplayEta(routeData)}` : ''}
+              {displayDistKm != null ? `${Number(displayDistKm).toFixed(1)} km` : ''}{' '}
+              {displayEta != null ? `• ${displayEta} min` : ''}
             </span>
           </div>
+          {userGpsCoords && userGpsMeta?.accuracy_m != null && (
+            <div className="text-[11px] text-sky-800 font-medium">
+              GPS accuracy: ±{Math.round(userGpsMeta.accuracy_m)} m
+              {userGpsMeta.mode === 'network_fallback' ? ' (Wi-Fi/Network)' : ''}
+            </div>
+          )}
           <div className="flex items-center gap-2 text-[#737373]">
             <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
             <span>
@@ -213,7 +228,7 @@ export default function Fallback2DMap({
           {Array.isArray(steps) && steps.length > 0 && (
             <ol className="list-decimal list-inside space-y-1 text-[#202124] max-h-24 overflow-y-auto pt-1 border-t border-[#F0E5DD]">
               {steps.slice(0, 6).map((st, idx) => (
-                <li key={idx}>{typeof st === 'string' ? st : st.instruction || st.text || JSON.stringify(st)}</li>
+                <li key={idx}>{typeof st === 'string' ? st : st.road_name || st.instruction || st.text || JSON.stringify(st)}</li>
               ))}
             </ol>
           )}

@@ -31,6 +31,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import MapView from './MapView';
+import RainEstimateCard from './RainEstimateCard';
 import { CITY_PRESETS, NETWORK_NODES } from '../api/embeddedEngine';
 import { api } from '../api/client';
 import { formatDisplayName, haversineKm, autoDetectPriority } from '../api/reportUtils';
@@ -58,6 +59,7 @@ const TRAVEL_TYPES = [
   { id: 'walking', label: 'Walking', sub: 'Footpaths & walkways', icon: Footprints, restricted: false },
   { id: 'bike', label: 'Bike / Scooty', sub: 'Two-wheeler', icon: Bike, restricted: false },
   { id: 'car', label: 'Car', sub: 'Standard passenger car', icon: Car, restricted: false },
+  { id: 'heavy_vehicle', label: 'Heavy Vehicle', sub: 'Truck / tanker (limits unverified)', icon: Truck, restricted: false },
   { id: 'auto', label: 'Auto Rickshaw', sub: 'Three-wheeler', icon: Car, restricted: false },
   { id: 'bus', label: 'Bus', sub: 'Passenger bus', icon: Truck, restricted: false },
   { id: 'ambulance', label: 'Ambulance', sub: 'Emergency medical unit', icon: Ambulance, restricted: true },
@@ -93,6 +95,7 @@ export default function HomeInputView({
   destNodeId,
   onSelectDest,
   userGpsCoords,
+  userGpsMeta = null,
   gpsBanner,
   onGeolocate,
   disasterType,
@@ -110,10 +113,11 @@ export default function HomeInputView({
   onChangeDebrisLevel,
   hospitals = [],
   incidents = [],
-  mapCenter = [80.9462, 26.8467],
+  mapCenter = null,
   operatingMode = 'hybrid',
   activeTrip = null,
   onResumeTrip = null,
+  onOpenRoadStatus = null,
   initialTravelMode = 'auto',
   previousPlan,
   onFindSafeRoute,
@@ -164,10 +168,11 @@ export default function HomeInputView({
 
   // Fetch suggested hazard when auto-detect is selected or location changes
   useEffect(() => {
+    const preset = currentCityId ? CITY_PRESETS.find((c) => c.id === currentCityId) : null;
+    const lat = userGpsCoords ? userGpsCoords[1] : preset?.coords?.[1] ?? null;
+    const lon = userGpsCoords ? userGpsCoords[0] : preset?.coords?.[0] ?? null;
+    if (lat == null || lon == null) return undefined;
     let active = true;
-    const preset = CITY_PRESETS.find((c) => c.id === currentCityId);
-    const lat = userGpsCoords ? userGpsCoords[1] : preset?.coords?.[1] || 26.8467;
-    const lon = userGpsCoords ? userGpsCoords[0] : preset?.coords?.[0] || 80.9462;
     api
       .suggestHazard({
         region_id: currentCityId,
@@ -447,6 +452,29 @@ export default function HomeInputView({
 
       {/* Main Trip Card */}
       <form onSubmit={handleFindRouteClick} className="max-w-2xl mx-auto px-4 sm:px-6 -mt-4 space-y-5">
+        {onOpenRoadStatus && (
+          <button
+            type="button"
+            onClick={onOpenRoadStatus}
+            className="w-full p-3.5 rounded-2xl bg-white border border-[#F0E5DD] hover:border-[#F28C45] shadow-sm flex items-center justify-between gap-3 text-left transition"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-[#FCE9DD] text-[#E87532] flex items-center justify-center shrink-0">
+                <Mountain className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-[#202124] truncate">
+                  {t(lang, 'road_status_check_cta')}
+                </div>
+                <div className="text-[11px] text-[#737373] truncate">
+                  {t(lang, 'road_status_unknown_warning')}
+                </div>
+              </div>
+            </div>
+            <ArrowRight className="w-4 h-4 text-[#E87532] shrink-0" />
+          </button>
+        )}
+
         {activeTrip?.active && onResumeTrip && (
           <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3 text-xs">
             <div className="font-bold text-emerald-900">
@@ -566,6 +594,18 @@ export default function HomeInputView({
                   : selectedOriginNode?.name || 'Not selected — tap Use My GPS or search above'}
               </span>
             </div>
+
+            <RainEstimateCard
+              coords={
+                usingLiveGps && userGpsCoords
+                  ? userGpsCoords
+                  : selectedOriginNode
+                  ? [selectedOriginNode.lon, selectedOriginNode.lat]
+                  : null
+              }
+              label={t(lang, 'rain_origin_label')}
+              lang={lang}
+            />
           </div>
 
           <div className="border-t border-[#F0E5DD]" />
@@ -661,6 +701,12 @@ export default function HomeInputView({
                 {customDestLabel || selectedDestNode?.name || 'Choose destination'}
               </span>
             </div>
+
+            <RainEstimateCard
+              coords={customDestCoords || (selectedDestNode ? [selectedDestNode.lon, selectedDestNode.lat] : null)}
+              label={t(lang, 'rain_dest_label')}
+              lang={lang}
+            />
           </div>
         </div>
 
@@ -683,6 +729,7 @@ export default function HomeInputView({
             <MapView
               regionCenter={(usingLiveGps && userGpsCoords) || mapCenter}
               userGpsCoords={userGpsCoords}
+              userGpsMeta={userGpsMeta}
               originCoords={usingLiveGps && userGpsCoords ? userGpsCoords : selectedOriginNode ? [selectedOriginNode.lon, selectedOriginNode.lat] : null}
               destCoords={customDestCoords || (selectedDestNode ? [selectedDestNode.lon, selectedDestNode.lat] : null)}
               originName={usingLiveGps && userGpsCoords ? 'My Live GPS' : selectedOriginNode?.name || 'Start'}
@@ -690,6 +737,7 @@ export default function HomeInputView({
               hospitals={hospitals}
               incidents={incidents}
               fitToRegionOnly={true}
+              onRequestGps={handleUseMyGps}
             />
           </div>
           {operatingMode !== 'live' && (
@@ -740,6 +788,11 @@ export default function HomeInputView({
                   </div>
                   <span className="text-xs font-bold text-[#202124]">{tr.label}</span>
                   <span className="text-[11px] text-[#737373]">{tr.sub}</span>
+                  {tr.id === 'heavy_vehicle' && (
+                    <span className="text-[10px] text-amber-800 font-semibold mt-1 leading-tight">
+                      Routing does not enforce weight, height, or bridge limits.
+                    </span>
+                  )}
                   {tr.restricted && (
                     <span className="text-[10px] text-orange-700 font-semibold mt-1 leading-tight">
                       For specially equipped vehicles only. Choose &apos;Car&apos; for a regular car.

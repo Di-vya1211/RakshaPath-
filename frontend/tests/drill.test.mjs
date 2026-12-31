@@ -16,7 +16,7 @@ for(const track of ['general','bus','fleet'])test('connected exercise '+track,()
   run('commander','Diversion requested');run('transport_officer','Proposed');run('district_officer','Authorized');run('depot_manager','Diverted');
  }else run('commander','Approved');
  run('field_crew',track==='bus'?'Reopen service':'Work completed');
- run(track==='bus'?'gov_admin':'company_admin','Resolved');
+ run(track==='bus'?'gov_admin':track==='fleet'?'company_admin':'district_officer','Resolved');
  assert.equal(d.cases[0].status,'Resolved');
 });
 

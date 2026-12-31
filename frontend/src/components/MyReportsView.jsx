@@ -20,6 +20,18 @@ import {
 import { api } from '../api/client';
 import { getDevicePosition } from '../api/geolocation';
 import { t } from '../api/i18n';
+import {
+  parseWaterDepthCm,
+  formatWaterDepthDisplay,
+  extractBackendReportId,
+} from '../api/reportPayload.mjs';
+import {
+  classifyTimelineError,
+  getRoleLabel,
+  getStageLabel,
+  isOwnReport,
+  sanitizeCitizenTimeline,
+} from '../api/reportTimeline.mjs';
 
 /**
  * Citizen & Field Report Center (#/reports)
@@ -29,13 +41,14 @@ import { t } from '../api/i18n';
  */
 export default function MyReportsView({
   onSelectCity,
+  currentUser = null,
   lang = 'en',
-  currentCityId = 'lucknow',
-  selectedState = 'Uttar Pradesh',
-  selectedDistrict = 'Lucknow',
+  currentCityId = null,
+  selectedState = '',
+  selectedDistrict = '',
   disasterType = 'flood',
   incidents = [],
-  mapCenter = [80.9462, 26.8467],
+  mapCenter = null,
   onRefreshIncidents = () => {},
 }) {
   const [hazardType, setHazardType] = useState('waterlogging');
@@ -50,7 +63,10 @@ export default function MyReportsView({
   const [voiceBlob, setVoiceBlob] = useState(null);
   const [isRecording, setIsRecording] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [serverWaking, setServerWaking] = useState(false);
+  const [timelineWaking, setTimelineWaking] = useState(false);
   const [feedback, setFeedback] = useState(null);
+  const draftClientReportIdRef = useRef(null);
   const [reports, setReports] = useState([]);
   const [offlineQueue, setOfflineQueue] = useState(() => api.getOfflineFieldReports());
   const [syncingQueue, setSyncingQueue] = useState(false);
@@ -98,9 +114,82 @@ export default function MyReportsView({
   };
   const [lookup,setLookup]=useState(()=>new URLSearchParams(location.search).get('report')||'');
   const [notice,setNotice]=useState('');
+  const [ownIds, setOwnIds] = useState(() => new Set());
+  const [activeTimeline, setActiveTimeline] = useState(null);
+  const [timelineLoading, setTimelineLoading] = useState(false);
+  const [timelineError, setTimelineError] = useState(null);
+  const timelineAbortRef = useRef(null);
   const requestNumber=useRef(0);
-  const combined=[...tracked.map(displayRow),...reports.filter(r=>!tracked.some(c=>c.id===r.id))]
+  const viewerUserId = currentUser?.user_id || api.getSession()?.user?.user_id || null;
+  const visibleReports = officialLogin
+    ? reports.filter((r) => isOwnReport(r, viewerUserId, ownIds))
+    : reports;
+  const combined=[...tracked.map(displayRow),...visibleReports.filter(r=>!tracked.some(c=>c.id===r.id))]
     .filter(r=>!lookup.trim()||String(r.id).toLowerCase().includes(lookup.trim().toLowerCase()));
+
+  useEffect(() => () => {
+    if (timelineAbortRef.current) timelineAbortRef.current.abort();
+  }, []);
+
+  const timelineErrorText = (code) => {
+    const map = {
+      unauthorized: 'timeline_err_401',
+      forbidden: 'timeline_err_403',
+      not_found: 'timeline_err_404',
+      server_error: 'timeline_err_server',
+      invalid_payload: 'timeline_err_invalid',
+      disabled: 'timeline_err_disabled',
+    };
+    return t(lang, map[code] || 'timeline_err_network');
+  };
+
+  const handleTrackTimeline = async (reportId) => {
+    const cleanId = String(reportId || '').trim();
+    if (!cleanId) return;
+    if (timelineAbortRef.current) {
+      timelineAbortRef.current.abort();
+      timelineAbortRef.current = null;
+    }
+    if (!officialLogin) {
+      setActiveTimeline(null);
+      setTimelineError('disabled');
+      return;
+    }
+    if (!viewerUserId) {
+      setActiveTimeline(null);
+      setTimelineError('unauthorized');
+      return;
+    }
+    const controller = new AbortController();
+    timelineAbortRef.current = controller;
+    setTimelineLoading(true);
+    setTimelineError(null);
+    setActiveTimeline(null);
+    try {
+      const raw = await api.getReportTimeline(cleanId, {
+        signal: controller.signal,
+        onSlowRequest: (slow) => {
+          if (!controller.signal.aborted) setTimelineWaking(slow);
+        },
+      });
+      if (controller.signal.aborted) return;
+      const sanitized = sanitizeCitizenTimeline(raw);
+      if (!sanitized) {
+        setTimelineError('invalid_payload');
+      } else {
+        setActiveTimeline(sanitized);
+      }
+    } catch (err) {
+      if (controller.signal.aborted || err?.name === 'AbortError') return;
+      const kind = classifyTimelineError(err);
+      if (kind !== 'aborted') setTimelineError(kind);
+    } finally {
+      if (!controller.signal.aborted) {
+        setTimelineLoading(false);
+        setTimelineWaking(false);
+      }
+    }
+  };
   const loadReports = async () => {
     refreshQueue();
     const number=++requestNumber.current;
@@ -190,11 +279,8 @@ export default function MyReportsView({
   };
 
   const isWaterHazard = hazardType === 'flooded_road' || hazardType === 'waterlogging';
-  const parsedDepth = !isWaterHazard || waterDepthCm === '' || waterDepthCm === 'unknown' ? null : Number(waterDepthCm);
-  const isDepthValid =
-    !isWaterHazard ||
-    parsedDepth === null ||
-    (Number.isFinite(parsedDepth) && parsedDepth >= 0 && parsedDepth <= 300);
+  const parsedDepth = !isWaterHazard ? null : parseWaterDepthCm(waterDepthCm);
+  const isDepthValid = !isWaterHazard || parsedDepth === null || !Number.isNaN(parsedDepth);
   const CONDITION_TO_SEVERITY = {
     completely_blocked: 5,
     partially_blocked: 4,
@@ -226,19 +312,25 @@ export default function MyReportsView({
     setFeedback(null);
     try {
       const hazardLabel = (hazardType || 'waterlogging').replace(/_/g, ' ');
-      const depthNum = parsedDepth ?? 0;
       const sevNum = CONDITION_TO_SEVERITY[roadCondition] || 3;
+      const areaLabel = [selectedDistrict, selectedState].filter(Boolean).join(', ');
       const descParts = [
         landmarkText.trim() ? `Location/Landmark: ${landmarkText.trim()}` : '',
-        notes.trim() || `${hazardLabel} (${roadCondition.replace(/_/g, ' ')}) in ${selectedDistrict}, ${selectedState}`,
+        notes.trim() || `${hazardLabel} (${roadCondition.replace(/_/g, ' ')})${areaLabel ? ` in ${areaLabel}` : ''}`,
       ].filter(Boolean);
+      // Reuse the same client_report_id on retry so Render slow responses never create duplicates.
+      if (!draftClientReportIdRef.current) {
+        draftClientReportIdRef.current = `REP-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      }
       const payloadObj = {
-        region_id: currentCityId,
+        client_report_id: draftClientReportIdRef.current,
+        region_id: currentCityId || undefined,
         report_type: 'citizen_observation',
         hazard_type: hazardType,
-        title: `${hazardLabel.charAt(0).toUpperCase() + hazardLabel.slice(1)}${isWaterHazard && parsedDepth != null ? ` (${depthNum} cm)` : ''}`,
-        district: selectedDistrict,
-        water_depth_cm: depthNum,
+        title: `${hazardLabel.charAt(0).toUpperCase() + hazardLabel.slice(1)}${isWaterHazard && parsedDepth != null ? ` (${parsedDepth} cm)` : ''}`,
+        district: selectedDistrict || undefined,
+        // Keep unknown/blank water depth as null — NEVER substitute 0 cm.
+        water_depth_cm: parsedDepth,
         vehicle_accessibility: sevNum >= 4 ? 'impassable' : 'passable_with_caution',
         severity: sevNum,
         road_condition: roadCondition,
@@ -249,31 +341,41 @@ export default function MyReportsView({
         reported_at: new Date().toISOString(),
       };
 
-      if(!officialLogin){
-        if(!['team','practice'].includes(destination))throw Error('Check your workspace access first.');
-        await routeReport(payloadObj,photoFile,voiceBlob);
-      }else{
-      const res = await api.submitFieldReport(payloadObj, photoFile, voiceBlob);
-      setOfflineQueue(api.getOfflineFieldReports());
-
-      if (res.queued_offline) {
-        setFeedback({ ok: true, text: 'Saved to offline queue — will sync automatically when online.' });
+      if (!officialLogin) {
+        if (!['team', 'practice'].includes(destination)) {
+          throw Error('Verified backend login is disabled. Check VITE_VERIFIED_LOGIN and VITE_API_BASE_URL.');
+        }
+        await routeReport(payloadObj, photoFile, voiceBlob);
       } else {
-        const createdRep = res.report || {
-          id: `REP-${Date.now()}`,
+        const res = await api.submitFieldReport(payloadObj, photoFile, voiceBlob, {
+          onSlowRequest: (slow) => setServerWaking(slow),
+        });
+        setOfflineQueue(api.getOfflineFieldReports());
+        const backendId = extractBackendReportId(res);
+        if (!backendId) {
+          throw new Error('Backend did not return a report ID. Submission NOT confirmed.');
+        }
+        const createdRep = {
+          ...(res.report || {}),
+          id: backendId,
           ...payloadObj,
           notes: payloadObj.description,
-          verification_status: 'pending',
-          created_at: payloadObj.reported_at,
+          verification_status: res.report?.verification_status || 'pending',
+          created_at: res.report?.created_at || payloadObj.reported_at,
         };
+        setOwnIds((prev) => {
+          const next = new Set(prev);
+          next.add(backendId);
+          return next;
+        });
         setReports((prev) => [createdRep, ...prev.filter((x) => x.id !== createdRep.id)]);
         setFeedback({
           ok: true,
-          text: `Report submitted (${createdRep.id}). Status: pending verification.`,
+          text: `Report saved on backend (ID: ${backendId}). Status: pending verification.`,
         });
       }
-      }
-      // Reset form on success to prevent duplicate submissions
+      // Reset form and idempotency key on confirmed success to prevent duplicate submissions
+      draftClientReportIdRef.current = null;
       setNotes('');
       setLandmarkText('');
       setPhotoFile(null);
@@ -285,6 +387,7 @@ export default function MyReportsView({
       setFeedback({ ok: false, text: err.message || 'Could not submit report.' });
     } finally {
       setSubmitting(false);
+      setServerWaking(false);
     }
   };
 
@@ -315,7 +418,7 @@ export default function MyReportsView({
             <a href="#/business" className="underline font-bold text-orange-900">Team workspace →</a>
             <h1 className="font-display text-2xl font-extrabold text-[#202124]">{t(lang, 'reports_title')}</h1>
             <p className="text-sm text-[#737373] mt-0.5">
-              Report flooded roads, blockages or debris in {selectedDistrict}. Follow Field Crew and Dispatcher updates below.
+              Report flooded roads, blockages or debris{selectedDistrict ? ` in ${selectedDistrict}` : ''}. Follow Field Crew and Dispatcher updates below.
             </p>
           </div>
           {offlineQueue.filter((q) => q.sync_status !== 'rejected').length > 0 && (
@@ -338,7 +441,27 @@ export default function MyReportsView({
 
       <div className="max-w-4xl mx-auto px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
         <form onSubmit={handleSubmit} className="lg:col-span-6 raksha-card p-5 space-y-4">
-          <h2 className="font-display text-base font-extrabold text-[#202124]">Submit a New Hazard Report</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-base font-extrabold text-[#202124]">Submit a New Hazard Report</h2>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase border ${
+                officialLogin
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                  : 'bg-amber-100 text-amber-950 border-amber-400'
+              }`}
+            >
+              {officialLogin
+                ? lang === 'hi' ? 'लाइव बैकएंड' : 'LIVE BACKEND'
+                : lang === 'hi' ? 'DEMO अभ्यास (बैकएंड पर नहीं जाएगा)' : 'DEMO PRACTICE (not sent to backend)'}
+            </span>
+          </div>
+
+          {serverWaking && (
+            <div role="status" className="p-3 rounded-2xl text-xs font-semibold flex items-center gap-2 border bg-amber-50 border-amber-300 text-amber-950">
+              <RefreshCw className="w-4 h-4 shrink-0 animate-spin text-amber-700" />
+              <span>{t(lang, 'server_waking_up')}</span>
+            </div>
+          )}
 
           {feedback && (
             <div
@@ -543,12 +666,88 @@ export default function MyReportsView({
             </label>
             <div className="flex gap-2">
               <input aria-label="Find report ID" className="border p-2 rounded-xl flex-1 min-w-0" placeholder="Find report ID" value={lookup} onChange={e=>setLookup(e.target.value)}/>
-              {lookup&&<button className="underline" onClick={()=>setLookup('')}>Show all</button>}
+              {officialLogin && lookup.trim() && (
+                <button
+                  type="button"
+                  disabled={timelineLoading}
+                  onClick={() => handleTrackTimeline(lookup.trim())}
+                  className="px-3 py-2 rounded-xl raksha-btn-primary text-xs font-bold shrink-0 disabled:opacity-50"
+                >
+                  {t(lang, 'timeline_track_btn')}
+                </button>
+              )}
+              {lookup&&<button type="button" className="underline text-xs" onClick={()=>setLookup('')}>Show all</button>}
             </div>
-            <p className="text-xs">Tracked reports across cities and community reports from {selectedDistrict}.</p>
+            <p className="text-xs">
+              {officialLogin
+                ? (viewerUserId ? t(lang, 'timeline_only_own_note') : t(lang, 'timeline_sign_in_prompt'))
+                : `Tracked reports across cities and community reports${selectedDistrict ? ` from ${selectedDistrict}` : ''}.`}
+            </p>
             {notice&&<p role="status">{notice}</p>}
             {destination==='error'&&<p>Team lookup failed. Refresh to check access.</p>}
           </div>
+
+          {(timelineLoading || timelineError || activeTimeline) && (
+            <section className="raksha-card p-4 border border-orange-200 bg-[#FFF9F5] space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-bold text-sm text-[#202124]">
+                  {t(lang, 'timeline_heading')}
+                  {activeTimeline ? ` · ${activeTimeline.reportId}` : ''}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (timelineAbortRef.current) timelineAbortRef.current.abort();
+                    setActiveTimeline(null);
+                    setTimelineError(null);
+                    setTimelineLoading(false);
+                  }}
+                  className="text-[11px] font-bold underline text-[#737373]"
+                >
+                  {t(lang, 'timeline_close')}
+                </button>
+              </div>
+              {timelineLoading && (
+                <p role="status" className="text-[#737373]">
+                  {timelineWaking ? t(lang, 'server_waking_up') : t(lang, 'timeline_loading')}
+                </p>
+              )}
+              {timelineError && (
+                <div role="alert" className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-800 font-semibold">
+                  {timelineErrorText(timelineError)}
+                </div>
+              )}
+              {activeTimeline && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap gap-3 text-[#202124]">
+                    <span>
+                      {t(lang, 'timeline_current_stage')}: <b>{getStageLabel(activeTimeline.currentStage, lang)}</b>
+                    </span>
+                    <span>
+                      {t(lang, 'timeline_next_role')}: <b>{getRoleLabel(activeTimeline.nextOwnerRole, lang)}</b>
+                    </span>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold text-[#737373]">{t(lang, 'timeline_history_label')}</div>
+                    {activeTimeline.history.length === 0 ? (
+                      <div className="text-[11px] text-[#737373]">{t(lang, 'timeline_no_history')}</div>
+                    ) : (
+                      <ol className="space-y-1 border-l-2 border-orange-200 pl-3">
+                        {activeTimeline.history.map((h, i) => (
+                          <li key={`${h.toStatus}-${i}`} className="text-[11px] text-[#202124]">
+                            <b>{getStageLabel(h.toStatus, lang)}</b>
+                            {h.actorRole ? ` · ${getRoleLabel(h.actorRole, lang)}` : ''}
+                            {h.at ? ` · ${new Date(h.at).toLocaleString(lang === 'hi' ? 'hi-IN' : 'en-IN')}` : ''}
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-[#737373]">{t(lang, 'timeline_privacy_note')}</p>
+                </div>
+              )}
+            </section>
+          )}
           <div className="flex items-center justify-between">
             <h2 className="font-display text-base font-extrabold text-[#202124]">
               Recent Community &amp; Field Reports
@@ -568,7 +767,7 @@ export default function MyReportsView({
               {offlineQueue.map((q) => {
                 const displayTitle =
                   q.title ||
-                  `${(q.hazard_type || 'flooded_road').replace(/_/g, ' ')} (${q.water_depth_cm ?? 0} cm)`;
+                  `${(q.hazard_type || 'flooded_road').replace(/_/g, ' ')} (${formatWaterDepthDisplay(q.water_depth_cm, lang)})`;
                 return (
                   <div key={q.client_report_id} className="raksha-card p-3.5 border-yellow-300 bg-yellow-50/50 space-y-1.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
@@ -681,13 +880,24 @@ export default function MyReportsView({
                           {Number(r.lat).toFixed(4)}, {Number(r.lon).toFixed(4)}
                         </span>
                       )}
-                      {r.water_depth_cm > 0 && <span>Water: {r.water_depth_cm} cm</span>}
+                      <span>
+                        {lang === 'hi' ? 'पानी:' : 'Water:'} {formatWaterDepthDisplay(r.water_depth_cm, lang)}
+                      </span>
+                      {officialLogin && r.id && !/^FREP-/i.test(String(r.id)) && (
+                        <button
+                          type="button"
+                          onClick={() => handleTrackTimeline(r.id)}
+                          className="ml-auto px-2.5 py-1 rounded-lg bg-[#FCE9DD] text-[#9A3412] font-bold text-[11px] hover:bg-[#F6B17A]/50"
+                        >
+                          {t(lang, 'timeline_track_btn')}
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
               })}
 
-              {!lookup&&incidents.length>0&&<h3 className="font-bold text-sm">Other area alerts · {selectedDistrict}</h3>}
+              {!lookup&&incidents.length>0&&<h3 className="font-bold text-sm">Other area alerts{selectedDistrict ? ` · ${selectedDistrict}` : ''}</h3>}
               {!lookup&&incidents.slice(0, 5).map((inc) => (
                 <div key={inc.id} className="raksha-card p-4 space-y-1">
                   <div className="flex items-center justify-between gap-2">

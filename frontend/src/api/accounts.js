@@ -1,6 +1,10 @@
-// Only enable against the organization's approved credential backend.
-export const officialLogin = import.meta.env.VITE_VERIFIED_LOGIN === 'true' &&
-  Boolean(import.meta.env.VITE_API_BASE_URL?.startsWith('https://'));
+import { isOfficialLoginEnabled } from './reportPayload.mjs';
+
+// Only enable against the organization's approved credential backend (HTTPS required;
+// http://localhost or http://127.0.0.1 allowed only in local development builds).
+export const officialLogin = isOfficialLoginEnabled(
+  typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : {}
+);
 
 export const isBusinessRole = role => !officialLogin && role !== 'citizen' && accounts.some(a=>a.id===role);
 

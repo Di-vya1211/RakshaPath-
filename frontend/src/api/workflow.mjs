@@ -16,12 +16,12 @@ export const stages={
  Proposed:['district_officer','Authorized','Recheck'],
  Authorized:['depot_manager','Diverted'],
  Diverted:['field_crew','Work completed'],
- 'Work completed':['admin','Resolved','Recheck'],
+ 'Work completed':['district_officer','Resolved','Recheck'],
  'Reopen service':['gov_admin','Resolved','Recheck']
 };
 export function decisions(row,role){
  const step=stages[row.status];
- if(!step||!(step[0]===role||role==='company_admin'&&step[0]==='admin'))return [];
+ if(!step||!(step[0]===role||(role==='company_admin'&&row.status==='Work completed'&&row.track==='fleet')))return [];
  return step.slice(1).map(s=>{
    if(row.status==='Dispatch verified'&&s==='Approved')return ({fleet:'Safety review',bus:'Diversion requested'})[row.track]||s;
    if(s==='Work completed'&&row.track==='bus')return 'Reopen service';

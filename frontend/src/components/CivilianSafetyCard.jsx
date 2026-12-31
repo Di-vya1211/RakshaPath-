@@ -119,7 +119,7 @@ export default function CivilianSafetyCard({
                 <div>
                   <span className="font-bold text-[#202124]">Nearest Reference Hospital: </span>
                   <span className="text-[#737373]">
-                    {hospital.name} (Reference capacity, not live: Trauma {hospital.beds_trauma_avail ?? 'N/A'}, ICU {hospital.beds_icu_avail ?? 'N/A'}).
+                    {hospital.name} (Beds: Unknown — call hospital or 108/112 to confirm).
                   </span>
                 </div>
               </div>
