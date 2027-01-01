@@ -37,6 +37,18 @@ def _recv_until(ws, target_types, max_reads=12):
 
 
 def test_complete_crew_to_officer_hungarian_to_crew_e2e_workflow():
+    from raksh_path.core.security import hash_password, save_user_record
+    for uid, role in [("crew-e2e-01", "field_crew"), ("disp-e2e-01", "dispatcher")]:
+        save_user_record({
+            "user_id": uid,
+            "display_name": f"TEST E2E {role}",
+            "roles": [role],
+            "jurisdiction_id": "prayagraj",
+            "status": "active",
+            "is_demo": True,
+            "id_verification_status": "verified",
+            "password_hash": hash_password("TestPass123!"),
+        })
     crew_tok = _login("crew-e2e-01", "field_crew", unit_id="AMB-01")
     disp_tok = _login("disp-e2e-01", "dispatcher")
 
@@ -131,10 +143,22 @@ def test_complete_crew_to_officer_hungarian_to_crew_e2e_workflow():
         assert rec["success"] is True
         assert len(rec["primary_route"]["coordinates"]) >= 2
 
+        # Advance through assigned Field Crew stages before dispatcher verification
+        from raksh_path.core.security import create_access_token
+        fc_tok, _ = create_access_token(report["assigned_to_user_id"], "field_crew", ["field_crew"], "Assigned Crew", jurisdiction_id="prayagraj", is_demo=True)
+        disp_ver_tok, _ = create_access_token("disp-e2e-01", "dispatcher", ["dispatcher"], "E2E Dispatcher", jurisdiction_id="prayagraj", is_demo=True)
+        for st, note in [("Assigned", None), ("Accepted", None), ("Arrived", None), ("Field verified", "Confirmed on site")]:
+            st_res = client.post(
+                f"/api/v1/workflow/reports/{report['id']}/transition",
+                headers={"Authorization": f"Bearer {fc_tok}"},
+                json={"next_stage": st, "note": note or ""},
+            )
+            assert st_res.status_code == 200, st_res.text
+
         # 5. Dispatcher verifies roadblock -> Hungarian re-optimization recalculates route
         verify_resp = client.post(
             f"/reports/field/{report['id']}/verify",
-            headers={"Authorization": f"Bearer {disp_tok}"},
+            headers={"Authorization": f"Bearer {disp_ver_tok}"},
             json={"status": "verified", "notes": "Verified photo and coordinates"},
         )
         assert verify_resp.status_code == 200

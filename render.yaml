@@ -5,7 +5,9 @@ services:
     dockerfilePath: ./Dockerfile.backend
     dockerContext: .
     plan: free
-    healthCheckPath: /ops/status
+    healthCheckPath: /health/ready
     envVars:
       - key: RAKSHAPATH_JWT_SECRET
         generateValue: true
+      - key: DATABASE_URL
+        sync: false

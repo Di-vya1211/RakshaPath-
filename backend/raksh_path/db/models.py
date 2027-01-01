@@ -109,6 +109,7 @@ class RouteChangeConfirmationRequest(BaseModel):
 class FieldReportVerifyRequest(BaseModel):
     status: str = Field(..., description="verified, rejected, or duplicate")
     notes: Optional[str] = None
+    verified_water_depth_cm: Optional[float] = Field(default=None, ge=0.0, le=2000.0)
 
 
 # ----------------- SENSORS & IOT -----------------

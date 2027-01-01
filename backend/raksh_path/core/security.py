@@ -34,10 +34,10 @@ ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 ALLOWED_AUDIO_EXTS = {".webm", ".ogg", ".wav", ".mp3", ".m4a"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
 
-# Role Groups A-E (backwards-compatible with original 5 roles)
+# Role Groups A-E (backwards-compatible with original 5 roles + all 13 workflow roles)
 ROLES = (
     # Group A - Public
-    "citizen", "traveller", "rider", "individual_driver",
+    "citizen", "driver", "traveller", "rider", "individual_driver",
     # Group B - Government & Public Transport
     "field_crew", "dispatcher", "transport_officer", "depot_manager",
     "district_officer", "commander", "gov_admin",
@@ -49,9 +49,27 @@ ROLES = (
     "tech_operator", "admin",
 )
 
+# Canonical 13 interconnected roles matching frontend/src/api/workflow.mjs
+CANONICAL_13_ROLES = (
+    "citizen",
+    "driver",
+    "field_crew",
+    "dispatcher",
+    "commander",
+    "admin",
+    "company_admin",
+    "safety_officer",
+    "fleet_manager",
+    "transport_officer",
+    "district_officer",
+    "depot_manager",
+    "gov_admin",
+)
+
 # Map legacy UI role display labels to canonical RBAC roles
 ROLE_ALIAS_MAP: Dict[str, str] = {
     "citizen": "citizen",
+    "driver": "driver",
     "traveller": "citizen",
     "rider": "citizen",
     "individual_driver": "citizen",
@@ -92,6 +110,14 @@ ROLE_PERMISSIONS: Dict[str, Set[str]] = {
         "create:sos",
         "create:citizen_report",
         "share:own_location",
+    },
+    "driver": {
+        "read:public",
+        "create:sos",
+        "create:citizen_report",
+        "share:own_location",
+        "update:own_gps",
+        "read:own_company_journey",
     },
     "field_crew": {
         "read:public",
@@ -304,6 +330,41 @@ USER_STORE: Dict[str, Dict[str, Any]] = {
 }
 
 
+def get_user_record(user_id: str) -> Optional[Dict[str, Any]]:
+    rec = USER_STORE.get(user_id)
+    if rec:
+        return rec
+    try:
+        from raksh_path.db.database import get_user_by_id
+        db_rec = get_user_by_id(user_id)
+        if db_rec:
+            USER_STORE[user_id] = db_rec
+            return db_rec
+    except Exception:
+        pass
+    return None
+
+
+def save_user_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    USER_STORE[record["user_id"]] = record
+    try:
+        from raksh_path.db.database import upsert_user
+        return upsert_user(record)
+    except Exception as exc:
+        logger.warning("Failed to persist user %s to SQLite: %s", record.get("user_id"), exc)
+        return record
+
+
+def seed_default_users_to_db() -> None:
+    try:
+        from raksh_path.db.database import get_user_by_id, upsert_user
+        for uid, rec in list(USER_STORE.items()):
+            if not get_user_by_id(uid):
+                upsert_user(rec)
+    except Exception as exc:
+        logger.warning("Default user DB seed skipped: %s", exc)
+
+
 def authenticate_user(
     user_id: str,
     password: str,
@@ -319,7 +380,7 @@ def authenticate_user(
             detail=f"Account temporarily locked due to failed logins. Retry in {wait_s}s.",
         )
 
-    rec = USER_STORE.get(user_id)
+    rec = get_user_record(user_id)
     if not rec or rec.get("status") != "active":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials or disabled account")
 
@@ -350,6 +411,11 @@ def authenticate_user(
         "role": chosen_role,
         "roles": allowed_roles,
         "unit_id": rec.get("unit_id"),
+        "organization_id": rec.get("organization_id"),
+        "jurisdiction_id": rec.get("jurisdiction_id"),
+        "facility_id": rec.get("facility_id"),
+        "official_id": rec.get("official_id"),
+        "id_verification_status": rec.get("id_verification_status", "unverified"),
         "is_demo": bool(rec.get("is_demo", False)),
     }
 
@@ -424,20 +490,35 @@ def verify_audit_chain() -> Dict[str, Any]:
 REVOKED_JTIS: Set[str] = set()
 
 
-def revoke_token_jti(jti: Optional[str]) -> None:
+def revoke_token_jti(jti: Optional[str], user_id: Optional[str] = None) -> None:
     if jti:
         REVOKED_JTIS.add(jti)
+        try:
+            from raksh_path.db.database import persist_revoked_jti
+            persist_revoked_jti(jti, user_id=user_id)
+        except Exception as exc:
+            logger.warning("Failed to persist revoked jti: %s", exc)
 
 
 def verify_access_token(token: str) -> Dict[str, Any]:
     try:
         decoded = jwt.decode(token, _DEFAULT_DEV_SECRET, algorithms=[JWT_ALGORITHM])
         jti = decoded.get("jti")
-        if jti and jti in REVOKED_JTIS:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication session has been revoked",
-            )
+        if jti:
+            revoked = jti in REVOKED_JTIS
+            if not revoked:
+                try:
+                    from raksh_path.db.database import is_jti_revoked_in_db
+                    revoked = is_jti_revoked_in_db(jti)
+                    if revoked:
+                        REVOKED_JTIS.add(jti)
+                except Exception:
+                    pass
+            if revoked:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Authentication session has been revoked",
+                )
         decoded["role"] = normalize_role(decoded.get("role"))
         return decoded
     except jwt.ExpiredSignatureError:

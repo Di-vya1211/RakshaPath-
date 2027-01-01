@@ -25,6 +25,17 @@ def test_bike_and_auto_vehicle_profiles_present():
 
 
 def test_report_verification_checks_duplicate_and_location():
+    from raksh_path.core.security import hash_password, save_user_record
+    save_user_record({
+        "user_id": "crew-ci-lko-01",
+        "display_name": "TEST Lucknow Crew",
+        "roles": ["field_crew"],
+        "jurisdiction_id": "lucknow",
+        "status": "active",
+        "is_demo": True,
+        "id_verification_status": "verified",
+        "password_hash": hash_password("TestPass123!"),
+    })
     region = "lucknow"
     now_iso = datetime.now(timezone.utc).isoformat()
     res1 = submit_field_report(

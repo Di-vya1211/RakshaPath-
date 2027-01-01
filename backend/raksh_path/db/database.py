@@ -2,12 +2,14 @@
 SQLite Database Connection and Persistence Layer for RakshaPath 3.0.
 Structured with standard SQL tables for seamless migration to PostgreSQL / PostGIS.
 """
+import os
+import re
 import sqlite3
 import json
 import uuid
 import logging
 from datetime import datetime, timezone
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from raksh_path.config import DB_PATH
 
 logger = logging.getLogger("raksh_path.database")
@@ -15,24 +17,94 @@ logger = logging.getLogger("raksh_path.database")
 _SCHEMA_INITIALIZED = False
 
 
+def get_database_url() -> str:
+    return (os.environ.get("DATABASE_URL") or "").strip()
+
+
+def is_postgres_enabled() -> bool:
+    url = get_database_url()
+    return url.startswith("postgres://") or url.startswith("postgresql://")
+
+
+def get_database_backend() -> str:
+    return "neon_postgresql" if is_postgres_enabled() else "sqlite"
+
+
+def _translate_sql_for_postgres(sql: str) -> str:
+    """Translates simple SQLite queries/placeholders into PostgreSQL syntax."""
+    translated = sql.replace("?", "%s")
+    if re.search(r"INSERT\s+OR\s+IGNORE\s+INTO", translated, flags=re.IGNORECASE):
+        translated = re.sub(r"INSERT\s+OR\s+IGNORE\s+INTO", "INSERT INTO", translated, flags=re.IGNORECASE)
+        if "ON CONFLICT" not in translated.upper():
+            translated = translated.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+    return translated
+
+
+class _PgCursorAdapter:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def execute(self, sql: str, params=None):
+        pg_sql = _translate_sql_for_postgres(sql)
+        if params is None:
+            return self._cursor.execute(pg_sql)
+        return self._cursor.execute(pg_sql, tuple(params))
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+
+class _PgConnectionAdapter:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def cursor(self):
+        return _PgCursorAdapter(self._conn.cursor())
+
+    def execute(self, sql: str, params=None):
+        cur = self.cursor()
+        cur.execute(sql, params)
+        return cur
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _raw_connection() -> sqlite3.Connection:
+def _raw_connection():
+    if is_postgres_enabled():
+        import psycopg
+        from psycopg.rows import dict_row
+        conn = psycopg.connect(get_database_url(), row_factory=dict_row, connect_timeout=15)
+        return _PgConnectionAdapter(conn)
     conn = sqlite3.connect(str(DB_PATH), timeout=15.0)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def get_db_connection() -> sqlite3.Connection:
+def get_db_connection():
     global _SCHEMA_INITIALIZED
     if not _SCHEMA_INITIALIZED:
         init_db()
     return _raw_connection()
 
 
-def _ensure_column(cursor: sqlite3.Cursor, table: str, column: str, definition: str) -> None:
+def _ensure_column(cursor, table: str, column: str, definition: str) -> None:
+    if is_postgres_enabled():
+        return
     cursor.execute(f"PRAGMA table_info({table})")
     existing = {row["name"] for row in cursor.fetchall()}
     if column not in existing:
@@ -41,6 +113,11 @@ def _ensure_column(cursor: sqlite3.Cursor, table: str, column: str, definition: 
 
 def init_db() -> None:
     global _SCHEMA_INITIALIZED
+    if is_postgres_enabled():
+        # Schema is provisioned in Neon Postgres (see postgres_schema.sql)
+        _SCHEMA_INITIALIZED = True
+        logger.info("Using Neon PostgreSQL database backend.")
+        return
     conn = _raw_connection()
     cursor = conn.cursor()
 
@@ -190,7 +267,7 @@ def init_db() -> None:
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS field_reports (
             id TEXT PRIMARY KEY,
-            client_report_id TEXT UNIQUE,
+            client_report_id TEXT,
             region_id TEXT NOT NULL,
             reporter_id TEXT NOT NULL,
             reporter_callsign TEXT NOT NULL,
@@ -215,6 +292,18 @@ def init_db() -> None:
             created_at TEXT NOT NULL
         )
     """)
+    _ensure_column(cursor, "field_reports", "workflow_stage", "TEXT DEFAULT 'Reported'")
+    _ensure_column(cursor, "field_reports", "track", "TEXT DEFAULT 'standard'")
+    _ensure_column(cursor, "field_reports", "assigned_to_user_id", "TEXT")
+    cursor.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_field_reports_reporter_client_id
+        ON field_reports(reporter_id, client_report_id)
+        WHERE reporter_id IS NOT NULL
+          AND reporter_id NOT IN ('', 'guest-anon', 'citizen_public', 'anonymous')
+          AND client_report_id IS NOT NULL
+    """)
+    _ensure_column(cursor, "field_reports", "assigned_to_role", "TEXT DEFAULT 'field_crew'")
+    _ensure_column(cursor, "field_reports", "updated_at", "TEXT")
 
     # 10. ML Feedback Samples from Verified Reports (Module 5)
     cursor.execute("""
@@ -226,10 +315,19 @@ def init_db() -> None:
             predicted_depth_m REAL,
             observed_depth_m REAL,
             vehicle_accessibility TEXT,
-            label_verified INTEGER DEFAULT 1,
-            created_at TEXT NOT NULL
+            label_verified INTEGER DEFAULT 0,
+            verified_by TEXT,
+            verified_at TEXT,
+            data_origin TEXT DEFAULT 'unknown',
+            is_test INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (report_id) REFERENCES field_reports (id)
         )
     """)
+    _ensure_column(cursor, "ml_feedback_samples", "verified_by", "TEXT")
+    _ensure_column(cursor, "ml_feedback_samples", "verified_at", "TEXT")
+    _ensure_column(cursor, "ml_feedback_samples", "data_origin", "TEXT DEFAULT 'unknown'")
+    _ensure_column(cursor, "ml_feedback_samples", "is_test", "INTEGER DEFAULT 0")
 
     # 11. IoT & Field Sensor Nodes (Module 1)
     cursor.execute("""
@@ -325,6 +423,175 @@ def init_db() -> None:
         )
     """)
 
+    # 15. Users & Official ID Verification (Member 3)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            roles_json TEXT NOT NULL,
+            unit_id TEXT,
+            organization_id TEXT,
+            jurisdiction_id TEXT,
+            facility_id TEXT,
+            official_id TEXT,
+            issuing_authority TEXT,
+            id_verification_status TEXT NOT NULL DEFAULT 'unverified',
+            id_verification_note TEXT,
+            verified_by TEXT,
+            verified_at TEXT,
+            status TEXT NOT NULL DEFAULT 'active',
+            is_demo INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+    # 16. Revoked JWT JTIs (Member 3)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS revoked_tokens (
+            jti TEXT PRIMARY KEY,
+            user_id TEXT,
+            revoked_at TEXT NOT NULL
+        )
+    """)
+
+    # 17. Enterprise Organizations, Employees, Vehicles, Delay Evidence & API Keys (Member 3)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS organizations (
+            organization_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            registration_number TEXT,
+            contact_email TEXT,
+            plan TEXT NOT NULL DEFAULT 'pilot',
+            vehicle_limit INTEGER NOT NULL DEFAULT 50,
+            monthly_api_quota INTEGER NOT NULL DEFAULT 50000,
+            api_calls_this_month INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS org_employees (
+            employee_id TEXT PRIMARY KEY,
+            organization_id TEXT NOT NULL,
+            user_id TEXT,
+            full_name TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'driver',
+            official_id TEXT,
+            duty_status TEXT NOT NULL DEFAULT 'on_duty',
+            assigned_vehicle_id TEXT,
+            verification_status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS org_vehicles (
+            vehicle_id TEXT PRIMARY KEY,
+            organization_id TEXT NOT NULL,
+            registration TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'delivery_van',
+            assigned_driver_id TEXT,
+            status TEXT NOT NULL DEFAULT 'active',
+            last_lat REAL,
+            last_lon REAL,
+            last_gps_at TEXT,
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS org_delay_evidence (
+            evidence_id TEXT PRIMARY KEY,
+            organization_id TEXT NOT NULL,
+            journey_id TEXT NOT NULL,
+            original_eta TEXT,
+            estimated_delay_min REAL DEFAULT 0,
+            hazard_category TEXT,
+            hazard_location TEXT,
+            source TEXT,
+            verification_status TEXT,
+            recorded_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS org_api_keys (
+            key_hash TEXT PRIMARY KEY,
+            key_id TEXT NOT NULL,
+            organization_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            scopes_json TEXT NOT NULL,
+            prefix TEXT NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            usage_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    # 18. Notifications (Member 3)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS notifications (
+            id TEXT PRIMARY KEY,
+            recipient_user_id TEXT,
+            recipient_role TEXT,
+            region_id TEXT,
+            organization_id TEXT,
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            target_type TEXT,
+            target_id TEXT,
+            is_read INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            read_at TEXT
+        )
+    """)
+
+    # 19. Report Workflow History (Member 3)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS report_workflow_history (
+            id TEXT PRIMARY KEY,
+            report_id TEXT NOT NULL,
+            from_status TEXT,
+            to_status TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            actor_role TEXT NOT NULL,
+            assigned_to_user_id TEXT,
+            assigned_to_role TEXT,
+            note TEXT,
+            track TEXT DEFAULT 'standard',
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    # 20. Mountain Traveller Check-ins (SAFE / NEED_HELP / NO_RESPONSE)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS mountain_checkins (
+            id TEXT PRIMARY KEY,
+            client_event_id TEXT,
+            user_id TEXT,
+            user_role TEXT DEFAULT 'citizen',
+            trail_id TEXT,
+            region_id TEXT,
+            traveller_name TEXT DEFAULT 'Traveller',
+            safety_status TEXT NOT NULL DEFAULT 'SAFE',
+            note TEXT,
+            lat REAL,
+            lon REAL,
+            recorded_at TEXT NOT NULL,
+            expected_return_at TEXT,
+            created_at TEXT NOT NULL
+        )
+    """)
+    cursor.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_mountain_checkins_user_event
+        ON mountain_checkins(user_id, client_event_id)
+        WHERE user_id IS NOT NULL AND client_event_id IS NOT NULL
+    """)
+
     conn.commit()
     conn.close()
     _SCHEMA_INITIALIZED = True
@@ -337,13 +604,29 @@ def save_incident(incident: Dict[str, Any]) -> None:
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT OR REPLACE INTO incidents (
+        INSERT INTO incidents (
             id, region_id, lat, lon, incident_type, severity,
             required_specialty, description, status, disaster_type,
             claimed_by, claimed_at, lock_expires_at, data_origin,
             contact_phone, resolved_at
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            region_id = excluded.region_id,
+            lat = excluded.lat,
+            lon = excluded.lon,
+            incident_type = excluded.incident_type,
+            severity = excluded.severity,
+            required_specialty = excluded.required_specialty,
+            description = excluded.description,
+            status = excluded.status,
+            disaster_type = excluded.disaster_type,
+            claimed_by = excluded.claimed_by,
+            claimed_at = excluded.claimed_at,
+            lock_expires_at = excluded.lock_expires_at,
+            data_origin = excluded.data_origin,
+            contact_phone = excluded.contact_phone,
+            resolved_at = excluded.resolved_at
     """, (
         incident["id"],
         incident.get("region_id", "prayagraj"),
@@ -572,13 +855,28 @@ def save_reoptimization_proposal(proposal: Dict[str, Any]) -> Dict[str, Any]:
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT OR REPLACE INTO reoptimization_proposals (
+        INSERT INTO reoptimization_proposals (
             id, region_id, incident_id, original_unit_id, original_hospital_id,
             proposed_unit_id, proposed_hospital_id, reason, original_eta_min,
             proposed_eta_min, eta_improvement_min, reliability_gain_pct,
             confirmation_status, decided_by, created_at, decided_at
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            region_id = excluded.region_id,
+            incident_id = excluded.incident_id,
+            original_unit_id = excluded.original_unit_id,
+            original_hospital_id = excluded.original_hospital_id,
+            proposed_unit_id = excluded.proposed_unit_id,
+            proposed_hospital_id = excluded.proposed_hospital_id,
+            reason = excluded.reason,
+            original_eta_min = excluded.original_eta_min,
+            proposed_eta_min = excluded.proposed_eta_min,
+            eta_improvement_min = excluded.eta_improvement_min,
+            reliability_gain_pct = excluded.reliability_gain_pct,
+            confirmation_status = excluded.confirmation_status,
+            decided_by = excluded.decided_by,
+            decided_at = excluded.decided_at
     """, (
         proposal["id"], proposal["region_id"], proposal["incident_id"],
         proposal["original_unit_id"], proposal["original_hospital_id"],
@@ -662,39 +960,63 @@ def get_crew_telemetry_history(unit_id: str, limit: int = 50) -> List[Dict[str, 
 
 # ----------------- FIELD REPORTS & ML FEEDBACK -----------------
 
+_ANONYMOUS_REPORTER_IDS = {"", "guest-anon", "citizen_public", "anonymous"}
+
+
 def save_field_report(report: Dict[str, Any]) -> Dict[str, Any]:
     conn = get_db_connection()
-    cursor = conn.cursor()
-    client_id = report.get("client_report_id")
-    if client_id:
-        cursor.execute("SELECT * FROM field_reports WHERE client_report_id = ?", (client_id,))
-        existing = cursor.fetchone()
-        if existing:
-            conn.close()
-            return dict(existing)
+    try:
+        cursor = conn.cursor()
+        client_id = report.get("client_report_id")
+        reporter_id = str(report.get("reporter_id") or "").strip()
+        is_authenticated_reporter = bool(reporter_id and reporter_id not in _ANONYMOUS_REPORTER_IDS)
 
-    cursor.execute("""
-        INSERT INTO field_reports (
-            id, client_report_id, region_id, reporter_id, reporter_callsign, reporter_role,
-            report_type, hazard_type, u_node, v_node, lat, lon, water_depth_cm,
-            vehicle_accessibility, severity, description, photo_path, voice_note_path,
-            verification_status, verified_by, verified_at, verification_notes, data_origin, created_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        report["id"], client_id, report["region_id"], report["reporter_id"],
-        report["reporter_callsign"], report["reporter_role"], report["report_type"],
-        report["hazard_type"], report.get("u_node"), report.get("v_node"),
-        report.get("lat"), report.get("lon"), report.get("water_depth_cm"),
-        report.get("vehicle_accessibility"), report.get("severity", 3),
-        report.get("description"), report.get("photo_path"), report.get("voice_note_path"),
-        report.get("verification_status", "pending"), report.get("verified_by"),
-        report.get("verified_at"), report.get("verification_notes"),
-        report.get("data_origin", "live"), report.get("created_at", _utc_now()),
-    ))
-    conn.commit()
-    conn.close()
-    return report
+        # Deduplicate client_report_id ONLY for the same authenticated reporter.
+        # Anonymous callers are never deduplicated against existing rows to prevent cross-user leakage.
+        if client_id and is_authenticated_reporter:
+            cursor.execute(
+                "SELECT * FROM field_reports WHERE client_report_id = ? AND reporter_id = ?",
+                (client_id, reporter_id),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                return dict(existing)
+
+        cursor.execute("""
+            INSERT INTO field_reports (
+                id, client_report_id, region_id, reporter_id, reporter_callsign, reporter_role,
+                report_type, hazard_type, u_node, v_node, lat, lon, water_depth_cm,
+                vehicle_accessibility, severity, description, photo_path, voice_note_path,
+                verification_status, verified_by, verified_at, verification_notes, data_origin, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            report["id"], client_id, report["region_id"], report["reporter_id"],
+            report["reporter_callsign"], report["reporter_role"], report["report_type"],
+            report["hazard_type"], report.get("u_node"), report.get("v_node"),
+            report.get("lat"), report.get("lon"), report.get("water_depth_cm"),
+            report.get("vehicle_accessibility"), report.get("severity", 3),
+            report.get("description"), report.get("photo_path"), report.get("voice_note_path"),
+            report.get("verification_status", "pending"), report.get("verified_by"),
+            report.get("verified_at"), report.get("verification_notes"),
+            report.get("data_origin", "live"), report.get("created_at", _utc_now()),
+        ))
+        conn.commit()
+        return report
+    finally:
+        conn.close()
+
+
+def delete_field_report(report_id: str) -> None:
+    """Removes a newly inserted report row when atomic workflow initialization fails."""
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM report_workflow_history WHERE report_id = ?", (report_id,))
+        cursor.execute("DELETE FROM field_reports WHERE id = ?", (report_id,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def get_field_reports(
@@ -754,9 +1076,10 @@ def save_ml_feedback_sample(sample: Dict[str, Any]) -> None:
     cursor.execute("""
         INSERT INTO ml_feedback_samples (
             id, report_id, region_id, edge_id, predicted_depth_m,
-            observed_depth_m, vehicle_accessibility, label_verified, created_at
+            observed_depth_m, vehicle_accessibility, label_verified,
+            verified_by, verified_at, data_origin, is_test, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         sample.get("id") or f"MLF-{uuid.uuid4().hex[:10].upper()}",
         sample["report_id"],
@@ -765,7 +1088,11 @@ def save_ml_feedback_sample(sample: Dict[str, Any]) -> None:
         sample.get("predicted_depth_m"),
         sample.get("observed_depth_m"),
         sample.get("vehicle_accessibility"),
-        1 if sample.get("label_verified", True) else 0,
+        1 if sample.get("label_verified", False) else 0,
+        sample.get("verified_by"),
+        sample.get("verified_at"),
+        sample.get("data_origin") or "unknown",
+        1 if sample.get("is_test") else 0,
         sample.get("created_at", _utc_now()),
     ))
     conn.commit()
@@ -787,12 +1114,27 @@ def upsert_sensor_node(node: Dict[str, Any]) -> None:
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT OR REPLACE INTO sensor_nodes (
+        INSERT INTO sensor_nodes (
             id, name, sensor_type, region_id, basin_id, state, district,
             lat, lon, gateway_id, status, last_heartbeat_at,
             warning_threshold_m, danger_threshold_m, metadata_json
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            sensor_type = excluded.sensor_type,
+            region_id = excluded.region_id,
+            basin_id = excluded.basin_id,
+            state = excluded.state,
+            district = excluded.district,
+            lat = excluded.lat,
+            lon = excluded.lon,
+            gateway_id = excluded.gateway_id,
+            status = excluded.status,
+            last_heartbeat_at = excluded.last_heartbeat_at,
+            warning_threshold_m = excluded.warning_threshold_m,
+            danger_threshold_m = excluded.danger_threshold_m,
+            metadata_json = excluded.metadata_json
     """, (
         node["id"], node["name"], node["sensor_type"], node["region_id"],
         node.get("basin_id"), node.get("state"), node.get("district"),
@@ -881,11 +1223,23 @@ def upsert_shelter(shelter: Dict[str, Any]) -> Dict[str, Any]:
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT OR REPLACE INTO shelters (
+        INSERT INTO shelters (
             id, name, region_id, district, lat, lon,
             capacity_total, capacity_used, facilities_json, status, contact, updated_at
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            region_id = excluded.region_id,
+            district = excluded.district,
+            lat = excluded.lat,
+            lon = excluded.lon,
+            capacity_total = excluded.capacity_total,
+            capacity_used = excluded.capacity_used,
+            facilities_json = excluded.facilities_json,
+            status = excluded.status,
+            contact = excluded.contact,
+            updated_at = excluded.updated_at
     """, (
         shelter["id"], shelter["name"], shelter["region_id"], shelter.get("district"),
         shelter["lat"], shelter["lon"], shelter["capacity_total"],
@@ -946,11 +1300,20 @@ def upsert_location_share(share: Dict[str, Any]) -> Dict[str, Any]:
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT OR REPLACE INTO location_shares (
+        INSERT INTO location_shares (
             token, sos_id, lat, lon, accuracy_m, authorized_contacts_json,
             active, updated_at, expires_at
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(token) DO UPDATE SET
+            sos_id = excluded.sos_id,
+            lat = excluded.lat,
+            lon = excluded.lon,
+            accuracy_m = excluded.accuracy_m,
+            authorized_contacts_json = excluded.authorized_contacts_json,
+            active = excluded.active,
+            updated_at = excluded.updated_at,
+            expires_at = excluded.expires_at
     """, (
         share["token"], share.get("sos_id"), share["lat"], share["lon"],
         share.get("accuracy_m"), json.dumps(share.get("authorized_contacts") or []),
@@ -976,3 +1339,709 @@ def get_location_share(token: str) -> Optional[Dict[str, Any]]:
     except Exception:
         d["authorized_contacts"] = []
     return d
+
+
+# ----------------- USERS & REVOKED TOKENS (MEMBER 3) -----------------
+
+def _row_to_user(row: sqlite3.Row) -> Dict[str, Any]:
+    d = dict(row)
+    try:
+        d["roles"] = json.loads(d.get("roles_json") or '["citizen"]')
+    except Exception:
+        d["roles"] = ["citizen"]
+    d["is_demo"] = bool(d.get("is_demo", 0))
+    return d
+
+
+def upsert_user(user: Dict[str, Any]) -> Dict[str, Any]:
+    now = _utc_now()
+    roles = user.get("roles") or ["citizen"]
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO users (
+            user_id, display_name, password_hash, roles_json, unit_id,
+            organization_id, jurisdiction_id, facility_id, official_id,
+            issuing_authority, id_verification_status, id_verification_note,
+            verified_by, verified_at, status, is_demo, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            display_name = excluded.display_name,
+            password_hash = excluded.password_hash,
+            roles_json = excluded.roles_json,
+            unit_id = excluded.unit_id,
+            organization_id = excluded.organization_id,
+            jurisdiction_id = excluded.jurisdiction_id,
+            facility_id = excluded.facility_id,
+            official_id = excluded.official_id,
+            issuing_authority = excluded.issuing_authority,
+            id_verification_status = excluded.id_verification_status,
+            id_verification_note = excluded.id_verification_note,
+            verified_by = excluded.verified_by,
+            verified_at = excluded.verified_at,
+            status = excluded.status,
+            is_demo = excluded.is_demo,
+            updated_at = excluded.updated_at
+    """, (
+        user["user_id"],
+        user.get("display_name") or user["user_id"],
+        user["password_hash"],
+        json.dumps(roles),
+        user.get("unit_id"),
+        user.get("organization_id"),
+        user.get("jurisdiction_id"),
+        user.get("facility_id"),
+        user.get("official_id"),
+        user.get("issuing_authority"),
+        user.get("id_verification_status", "unverified"),
+        user.get("id_verification_note"),
+        user.get("verified_by"),
+        user.get("verified_at"),
+        user.get("status", "active"),
+        1 if user.get("is_demo") else 0,
+        user.get("created_at") or now,
+        now,
+    ))
+    conn.commit()
+    conn.close()
+    return get_user_by_id(user["user_id"]) or user
+
+
+def get_user_by_id(user_id: str) -> Optional[Dict[str, Any]]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return _row_to_user(row) if row else None
+
+
+def get_all_users() -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users ORDER BY created_at DESC")
+    rows = [_row_to_user(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+
+def delete_user_record(user_id: str) -> None:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+
+
+def persist_revoked_jti(jti: str, user_id: Optional[str] = None) -> None:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT OR IGNORE INTO revoked_tokens (jti, user_id, revoked_at) VALUES (?, ?, ?)",
+        (jti, user_id, _utc_now()),
+    )
+    conn.commit()
+    conn.close()
+
+
+def is_jti_revoked_in_db(jti: str) -> bool:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM revoked_tokens WHERE jti = ?", (jti,))
+    row = cursor.fetchone()
+    conn.close()
+    return row is not None
+
+
+# ----------------- ORGANIZATIONS, EMPLOYEES, FLEET & KEYS (MEMBER 3) -----------------
+
+def upsert_organization(org: Dict[str, Any]) -> Dict[str, Any]:
+    now = _utc_now()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO organizations (
+            organization_id, name, registration_number, contact_email, plan,
+            vehicle_limit, monthly_api_quota, api_calls_this_month, status, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(organization_id) DO UPDATE SET
+            name = excluded.name,
+            registration_number = excluded.registration_number,
+            contact_email = excluded.contact_email,
+            plan = excluded.plan,
+            vehicle_limit = excluded.vehicle_limit,
+            monthly_api_quota = excluded.monthly_api_quota,
+            api_calls_this_month = excluded.api_calls_this_month,
+            status = excluded.status
+    """, (
+        org["organization_id"],
+        org["name"],
+        org.get("registration_number"),
+        org.get("contact_email"),
+        org.get("plan", "pilot"),
+        int(org.get("vehicle_limit", 50)),
+        int(org.get("monthly_api_quota", 50000)),
+        int(org.get("api_calls_this_month", 0)),
+        org.get("status", "active"),
+        org.get("created_at") or now,
+    ))
+    conn.commit()
+    conn.close()
+    return get_organization(org["organization_id"]) or org
+
+
+def get_organization(org_id: str) -> Optional[Dict[str, Any]]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM organizations WHERE organization_id = ?", (org_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def increment_org_api_calls(org_id: str) -> None:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE organizations SET api_calls_this_month = api_calls_this_month + 1 WHERE organization_id = ?",
+        (org_id,),
+    )
+    conn.commit()
+    conn.close()
+
+
+def upsert_org_employee(emp: Dict[str, Any]) -> Dict[str, Any]:
+    now = _utc_now()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO org_employees (
+            employee_id, organization_id, user_id, full_name, role,
+            official_id, duty_status, assigned_vehicle_id, verification_status, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(employee_id) DO UPDATE SET
+            full_name = excluded.full_name,
+            role = excluded.role,
+            official_id = excluded.official_id,
+            duty_status = excluded.duty_status,
+            assigned_vehicle_id = excluded.assigned_vehicle_id,
+            verification_status = excluded.verification_status
+    """, (
+        emp["employee_id"],
+        emp["organization_id"],
+        emp.get("user_id"),
+        emp.get("full_name") or emp.get("name") or emp["employee_id"],
+        emp.get("role", "driver"),
+        emp.get("official_id"),
+        emp.get("duty_status", "on_duty"),
+        emp.get("assigned_vehicle_id"),
+        emp.get("verification_status", "pending"),
+        emp.get("created_at") or now,
+    ))
+    conn.commit()
+    conn.close()
+    return get_org_employee(emp["organization_id"], emp["employee_id"]) or emp
+
+
+def get_org_employees(org_id: str) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM org_employees WHERE organization_id = ? ORDER BY created_at DESC", (org_id,))
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    for r in rows:
+        r["driver_id"] = r["employee_id"]
+        r["name"] = r["full_name"]
+    return rows
+
+
+def get_org_employee(org_id: str, employee_id: str) -> Optional[Dict[str, Any]]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT * FROM org_employees WHERE organization_id = ? AND employee_id = ?",
+        (org_id, employee_id),
+    )
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        return None
+    d = dict(row)
+    d["driver_id"] = d["employee_id"]
+    d["name"] = d["full_name"]
+    return d
+
+
+def delete_org_employee(org_id: str, employee_id: str) -> bool:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "DELETE FROM org_employees WHERE organization_id = ? AND employee_id = ?",
+        (org_id, employee_id),
+    )
+    deleted = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+def upsert_org_vehicle(veh: Dict[str, Any]) -> Dict[str, Any]:
+    now = _utc_now()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO org_vehicles (
+            vehicle_id, organization_id, registration, category, assigned_driver_id,
+            status, last_lat, last_lon, last_gps_at, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(vehicle_id) DO UPDATE SET
+            registration = excluded.registration,
+            category = excluded.category,
+            assigned_driver_id = excluded.assigned_driver_id,
+            status = excluded.status,
+            last_lat = excluded.last_lat,
+            last_lon = excluded.last_lon,
+            last_gps_at = excluded.last_gps_at
+    """, (
+        veh["vehicle_id"],
+        veh["organization_id"],
+        veh.get("registration") or "UNREGISTERED",
+        veh.get("category") or "delivery_van",
+        veh.get("assigned_driver_id"),
+        veh.get("status") or "active",
+        veh.get("last_lat"),
+        veh.get("last_lon"),
+        veh.get("last_gps_at"),
+        veh.get("created_at") or now,
+    ))
+    conn.commit()
+    conn.close()
+    return get_org_vehicle(veh["organization_id"], veh["vehicle_id"]) or veh
+
+
+def get_org_vehicles(org_id: str) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM org_vehicles WHERE organization_id = ? ORDER BY created_at DESC", (org_id,))
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+
+def get_org_vehicle(org_id: str, vehicle_id: str) -> Optional[Dict[str, Any]]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT * FROM org_vehicles WHERE organization_id = ? AND vehicle_id = ?",
+        (org_id, vehicle_id),
+    )
+    row = cursor.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def delete_org_vehicle(org_id: str, vehicle_id: str) -> bool:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "DELETE FROM org_vehicles WHERE organization_id = ? AND vehicle_id = ?",
+        (org_id, vehicle_id),
+    )
+    deleted = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+def save_org_delay_evidence(ev: Dict[str, Any]) -> Dict[str, Any]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO org_delay_evidence (
+            evidence_id, organization_id, journey_id, original_eta, estimated_delay_min,
+            hazard_category, hazard_location, source, verification_status, recorded_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        ev["evidence_id"],
+        ev["organization_id"],
+        ev["journey_id"],
+        ev.get("original_eta"),
+        ev.get("estimated_delay_min", 0),
+        ev.get("hazard_category"),
+        ev.get("hazard_location"),
+        ev.get("source"),
+        ev.get("verification_status"),
+        ev.get("recorded_at") or _utc_now(),
+    ))
+    conn.commit()
+    conn.close()
+    return ev
+
+
+def get_org_delay_evidence(org_id: str) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM org_delay_evidence WHERE organization_id = ? ORDER BY recorded_at DESC", (org_id,))
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+
+def save_org_api_key(rec: Dict[str, Any]) -> Dict[str, Any]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO org_api_keys (
+            key_hash, key_id, organization_id, label, scopes_json,
+            prefix, revoked, usage_count, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        rec["key_hash"],
+        rec["key_id"],
+        rec["organization_id"],
+        rec["label"],
+        json.dumps(rec.get("scopes") or []),
+        rec["prefix"],
+        1 if rec.get("revoked") else 0,
+        int(rec.get("usage_count", 0)),
+        rec.get("created_at") or _utc_now(),
+    ))
+    conn.commit()
+    conn.close()
+    return rec
+
+
+def get_org_api_key_by_hash(key_hash: str) -> Optional[Dict[str, Any]]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM org_api_keys WHERE key_hash = ?", (key_hash,))
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        return None
+    d = dict(row)
+    d["revoked"] = bool(d.get("revoked", 0))
+    try:
+        d["scopes"] = json.loads(d.get("scopes_json") or "[]")
+    except Exception:
+        d["scopes"] = []
+    return d
+
+
+def increment_api_key_usage(key_hash: str) -> None:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE org_api_keys SET usage_count = usage_count + 1 WHERE key_hash = ?", (key_hash,))
+    conn.commit()
+    conn.close()
+
+
+def list_org_api_keys(org_id: str) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT key_id, organization_id, label, scopes_json, prefix, revoked, usage_count, created_at FROM org_api_keys WHERE organization_id = ? ORDER BY created_at DESC", (org_id,))
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    for r in rows:
+        r["revoked"] = bool(r.get("revoked", 0))
+        try:
+            r["scopes"] = json.loads(r.get("scopes_json") or "[]")
+        except Exception:
+            r["scopes"] = []
+    return rows
+
+
+def revoke_org_api_key(org_id: str, key_id: str) -> bool:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE org_api_keys SET revoked = 1 WHERE organization_id = ? AND key_id = ?",
+        (org_id, key_id),
+    )
+    updated = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return updated
+
+
+# ----------------- NOTIFICATIONS & WORKFLOW HISTORY (MEMBER 3) -----------------
+
+def create_notification(
+    title: str,
+    message: str,
+    event_type: str,
+    recipient_user_id: Optional[str] = None,
+    recipient_role: Optional[str] = None,
+    region_id: Optional[str] = None,
+    organization_id: Optional[str] = None,
+    target_type: Optional[str] = None,
+    target_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    notif = {
+        "id": f"NTF-{uuid.uuid4().hex[:10].upper()}",
+        "recipient_user_id": recipient_user_id,
+        "recipient_role": recipient_role,
+        "region_id": region_id,
+        "organization_id": organization_id,
+        "title": title,
+        "message": message,
+        "event_type": event_type,
+        "target_type": target_type,
+        "target_id": target_id,
+        "is_read": 0,
+        "created_at": _utc_now(),
+        "read_at": None,
+    }
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO notifications (
+            id, recipient_user_id, recipient_role, region_id, organization_id,
+            title, message, event_type, target_type, target_id, is_read, created_at, read_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        notif["id"], notif["recipient_user_id"], notif["recipient_role"],
+        notif["region_id"], notif["organization_id"], notif["title"],
+        notif["message"], notif["event_type"], notif["target_type"],
+        notif["target_id"], notif["is_read"], notif["created_at"], notif["read_at"],
+    ))
+    conn.commit()
+    conn.close()
+    notif["is_read"] = False
+    return notif
+
+
+def get_notifications_for_user(
+    user_id: str,
+    role: str,
+    organization_id: Optional[str] = None,
+    unread_only: bool = False,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    clauses = ["(recipient_user_id = ? OR (recipient_user_id IS NULL AND recipient_role = ?) OR (recipient_user_id IS NULL AND recipient_role IS NULL))"]
+    params: List[Any] = [user_id, role]
+    if organization_id:
+        clauses.append("(organization_id IS NULL OR organization_id = ?)")
+        params.append(organization_id)
+    if unread_only:
+        clauses.append("is_read = 0")
+    params.append(limit)
+    sql = f"SELECT * FROM notifications WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?"
+    cursor.execute(sql, params)
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    for r in rows:
+        r["is_read"] = bool(r.get("is_read", 0))
+    return rows
+
+
+def mark_notification_read(notification_id: str, user_id: str, role: str) -> Optional[Dict[str, Any]]:
+    now = _utc_now()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        UPDATE notifications SET is_read = 1, read_at = ?
+        WHERE id = ? AND (recipient_user_id = ? OR (recipient_user_id IS NULL AND recipient_role = ?))
+        """,
+        (now, notification_id, user_id, role),
+    )
+    updated_rows = cursor.rowcount
+    conn.commit()
+    if updated_rows == 0:
+        conn.close()
+        return None
+    cursor.execute("SELECT * FROM notifications WHERE id = ?", (notification_id,))
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        return None
+    d = dict(row)
+    d["is_read"] = bool(d.get("is_read", 0))
+    return d
+
+
+def mark_all_notifications_read(user_id: str, role: str) -> int:
+    now = _utc_now()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        UPDATE notifications SET is_read = 1, read_at = ?
+        WHERE is_read = 0 AND (recipient_user_id = ? OR (recipient_user_id IS NULL AND recipient_role = ?))
+        """,
+        (now, user_id, role),
+    )
+    count = cursor.rowcount
+    conn.commit()
+    conn.close()
+    return count
+
+
+def update_field_report_workflow(
+    report_id: str,
+    workflow_stage: str,
+    assigned_to_user_id: Optional[str] = None,
+    assigned_to_role: Optional[str] = None,
+    track: Optional[str] = None,
+    verification_status: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    now = _utc_now()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    fields = ["workflow_stage = ?", "updated_at = ?"]
+    params: List[Any] = [workflow_stage, now]
+    if assigned_to_user_id is not None:
+        fields.append("assigned_to_user_id = ?")
+        params.append(assigned_to_user_id)
+    if assigned_to_role is not None:
+        fields.append("assigned_to_role = ?")
+        params.append(assigned_to_role)
+    if track is not None:
+        fields.append("track = ?")
+        params.append(track)
+    if verification_status is not None:
+        fields.append("verification_status = ?")
+        params.append(verification_status)
+    params.append(report_id)
+    cursor.execute(f"UPDATE field_reports SET {', '.join(fields)} WHERE id = ?", params)
+    conn.commit()
+    conn.close()
+    return get_field_report_by_id(report_id)
+
+
+def record_workflow_history(
+    report_id: str,
+    from_status: Optional[str],
+    to_status: str,
+    actor_id: str,
+    actor_role: str,
+    assigned_to_user_id: Optional[str] = None,
+    assigned_to_role: Optional[str] = None,
+    note: Optional[str] = None,
+    track: str = "standard",
+) -> Dict[str, Any]:
+    entry = {
+        "id": f"WFH-{uuid.uuid4().hex[:10].upper()}",
+        "report_id": report_id,
+        "from_status": from_status,
+        "to_status": to_status,
+        "actor_id": actor_id,
+        "actor_role": actor_role,
+        "assigned_to_user_id": assigned_to_user_id,
+        "assigned_to_role": assigned_to_role,
+        "note": note,
+        "track": track,
+        "created_at": _utc_now(),
+    }
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO report_workflow_history (
+            id, report_id, from_status, to_status, actor_id, actor_role,
+            assigned_to_user_id, assigned_to_role, note, track, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        entry["id"], entry["report_id"], entry["from_status"], entry["to_status"],
+        entry["actor_id"], entry["actor_role"], entry["assigned_to_user_id"],
+        entry["assigned_to_role"], entry["note"], entry["track"], entry["created_at"],
+    ))
+    conn.commit()
+    conn.close()
+    return entry
+
+
+def get_workflow_history(report_id: str) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT * FROM report_workflow_history WHERE report_id = ? ORDER BY created_at ASC",
+        (report_id,),
+    )
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+
+# ----------------- MOUNTAIN CHECK-INS -----------------
+
+def save_mountain_checkin(rec: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """
+    Persists a mountain traveller check-in idempotently on (user_id, client_event_id).
+    Never returns another user's record; anonymous submissions (user_id is None) are never deduplicated.
+    Returns (record, is_duplicate).
+    """
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        ceid = rec.get("client_event_id")
+        uid = rec.get("user_id")
+        if uid and ceid:
+            cursor.execute(
+                "SELECT * FROM mountain_checkins WHERE user_id = ? AND client_event_id = ?",
+                (uid, ceid),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                return dict(existing), True
+
+        cursor.execute("""
+            INSERT INTO mountain_checkins (
+                id, client_event_id, user_id, user_role, trail_id, region_id,
+                traveller_name, safety_status, note, lat, lon,
+                recorded_at, expected_return_at, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            rec["id"], ceid, uid, rec.get("user_role") or "citizen",
+            rec.get("trail_id"), rec.get("region_id"),
+            rec.get("traveller_name") or "Traveller",
+            rec["safety_status"], rec.get("note"),
+            rec.get("lat"), rec.get("lon"),
+            rec["recorded_at"], rec.get("expected_return_at"), rec["created_at"],
+        ))
+        conn.commit()
+        return rec, False
+    finally:
+        conn.close()
+
+
+def list_mountain_checkins(
+    user_id: Optional[str] = None,
+    safety_status: Optional[str] = None,
+    trail_id: Optional[str] = None,
+    region_id: Optional[str] = None,
+    limit: int = 100,
+) -> List[Dict[str, Any]]:
+    clauses: List[str] = []
+    params: List[Any] = []
+    if user_id:
+        clauses.append("user_id = ?")
+        params.append(user_id)
+    if safety_status:
+        clauses.append("safety_status = ?")
+        params.append(safety_status.upper())
+    if trail_id:
+        clauses.append("trail_id = ?")
+        params.append(trail_id)
+    if region_id:
+        clauses.append("region_id = ?")
+        params.append(region_id)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(limit)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(f"SELECT * FROM mountain_checkins {where} ORDER BY recorded_at DESC LIMIT ?", params)
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
