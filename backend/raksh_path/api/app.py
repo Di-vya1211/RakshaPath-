@@ -51,9 +51,12 @@ from raksh_path.core.security import (
     get_current_user,
     get_optional_user,
     get_permissions_for_role,
+    get_user_record,
     hash_password,
     normalize_role,
     require_roles,
+    save_user_record,
+    seed_default_users_to_db,
     enforce_rate_limit,
     validate_and_save_upload,
     verify_audit_chain,
@@ -163,18 +166,76 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+def _allowed_cors_origins() -> List[str]:
+    origins = ["http://localhost:5173"]
+    frontend_url = os.environ.get("FRONTEND_URL", "").strip()
+    if frontend_url:
+        for item in frontend_url.split(","):
+            cleaned = item.strip().rstrip("/")
+            if cleaned and cleaned not in origins:
+                origins.append(cleaned)
+    return origins
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_allowed_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def security_headers_and_request_id(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or f"req-{uuid.uuid4().hex[:12]}"
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(self), camera=(self), microphone=(self)"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    if mode_manager.environment == "production":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
+
+
 from raksh_path.api.v1_router import v1_router
 app.include_router(v1_router)
 from raksh_path.api.ml_routes import router as ml_router
 app.include_router(ml_router)
+
+
+@app.get("/health/live")
+def health_live():
+    return {
+        "status": "ok",
+        "service": "rakshapath-api",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/health/ready")
+def health_ready():
+    try:
+        from raksh_path.db.database import get_db_connection, get_database_backend
+        conn = get_db_connection()
+        conn.execute("SELECT 1").fetchone()
+        conn.close()
+        seed_default_users_to_db()
+        return {
+            "status": "ready",
+            "database": "connected",
+            "database_backend": get_database_backend(),
+            "environment": mode_manager.environment,
+            "operating_mode": mode_manager.mode,
+            "jwt_secret_configured": bool(os.environ.get("RAKSHAPATH_JWT_SECRET")),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Database not ready: {exc}")
 
 
 @app.get("/")
@@ -244,9 +305,15 @@ def register_citizen(payload: Dict[str, Any], request: Request):
     if not (3 <= len(uid) <= 120 and 1 <= len(name) <= 80 and 12 <= len(password) <= 256):
         raise HTTPException(status_code=422, detail="Invalid registration fields.")
     record = dict(user_id=uid, display_name=name, roles=["citizen"], unit_id=None,
-                  status="active", is_demo=False, password_hash=hash_password(password))
+                  status="active", is_demo=False, password_hash=hash_password(password),
+                  id_verification_status="unverified")
     if USER_STORE.setdefault(uid, record) is not record:
         raise HTTPException(status_code=409, detail="User ID unavailable.")
+    try:
+        from raksh_path.db.database import upsert_user
+        upsert_user(record)
+    except Exception:
+        pass
     return {"success": True}
 
 
@@ -286,6 +353,9 @@ def login_with_credentials(payload: Dict[str, Any], request: Request):
         roles=auth_user["roles"],
         display_name=auth_user["display_name"],
         unit_id=auth_user.get("unit_id"),
+        organization_id=auth_user.get("organization_id"),
+        jurisdiction_id=auth_user.get("jurisdiction_id"),
+        facility_id=auth_user.get("facility_id"),
         is_demo=auth_user.get("is_demo", False),
     )
     refresh_tok = create_refresh_token(auth_user["user_id"], auth_user["role"])
@@ -310,6 +380,11 @@ def login_with_credentials(payload: Dict[str, Any], request: Request):
             "roles": claims["roles"],
             "display_name": claims["display_name"],
             "unit_id": claims.get("unit_id"),
+            "organization_id": claims.get("organization_id"),
+            "jurisdiction_id": claims.get("jurisdiction_id"),
+            "facility_id": claims.get("facility_id"),
+            "official_id": auth_user.get("official_id"),
+            "id_verification_status": auth_user.get("id_verification_status", "unverified"),
             "is_demo": claims.get("is_demo", False),
             "permissions": claims["permissions"],
         },
@@ -346,7 +421,11 @@ def switch_assigned_role(
     user: Dict[str, Any] = Depends(get_current_user),
 ):
     target_role = normalize_role(payload.get("role"))
-    assigned = [normalize_role(r) for r in (user.get("roles") or [user.get("role", "citizen")])]
+    db_rec = get_user_record(user["sub"])
+    if db_rec:
+        assigned = [normalize_role(r) for r in (db_rec.get("roles") or ["citizen"])]
+    else:
+        assigned = [normalize_role(r) for r in (user.get("roles") or [user.get("role", "citizen")])]
     if target_role not in assigned:
         append_chained_audit(
             actor_id=user["sub"],
@@ -405,26 +484,180 @@ def create_user_admin(
     roles = [normalize_role(r) for r in (payload.get("roles") or ["citizen"])]
     if not uid or len(pw) < 6:
         raise HTTPException(status_code=422, detail="Valid user_id and password (>=6 chars) required")
-    USER_STORE[uid] = {
+    rec = {
         "user_id": uid,
         "display_name": payload.get("display_name") or uid,
         "roles": roles,
         "unit_id": payload.get("unit_id"),
+        "organization_id": payload.get("organization_id"),
+        "jurisdiction_id": payload.get("jurisdiction_id"),
+        "facility_id": payload.get("facility_id"),
+        "official_id": payload.get("official_id"),
+        "issuing_authority": payload.get("issuing_authority"),
+        "id_verification_status": payload.get("id_verification_status") or ("verified" if payload.get("official_id") else "unverified"),
         "status": "active",
         "is_demo": bool(payload.get("is_demo", False)),
         "password_hash": hash_password(pw),
     }
+    save_user_record(rec)
     append_chained_audit(
         actor_id=user["sub"],
         actor_role=user["role"],
         action="admin.user_created",
         target_type="user",
         target_id=uid,
-        after_summary=f"roles={roles}",
+        after_summary=f"roles={roles}, org={rec.get('organization_id')}, jur={rec.get('jurisdiction_id')}",
         data_mode=mode_manager.mode,
         ip_address=request.client.host if request.client else None,
     )
-    return {"success": True, "user_id": uid, "roles": roles}
+    return {
+        "success": True,
+        "user_id": uid,
+        "roles": roles,
+        "organization_id": rec.get("organization_id"),
+        "jurisdiction_id": rec.get("jurisdiction_id"),
+        "official_id": rec.get("official_id"),
+        "id_verification_status": rec["id_verification_status"],
+    }
+
+
+@app.post("/auth/official-id/submit")
+def submit_official_id_verification(
+    payload: Dict[str, Any],
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    official_id = str(payload.get("official_id") or "").strip().upper()
+    issuing_authority = str(payload.get("issuing_authority") or "").strip()
+    if len(official_id) < 3 or len(official_id) > 64:
+        raise HTTPException(status_code=422, detail="Valid official_id (3-64 chars) is required.")
+    uid = user["sub"]
+    rec = get_user_record(uid)
+    if not rec:
+        raise HTTPException(status_code=404, detail="User account not found.")
+    rec["official_id"] = official_id
+    rec["issuing_authority"] = issuing_authority or "Self-declared"
+    rec["id_verification_status"] = "pending"
+    rec["id_verification_note"] = payload.get("note")
+    save_user_record(rec)
+    from raksh_path.db.database import create_notification
+    notif = create_notification(
+        title=f"Official ID submitted: {uid}",
+        message=f"User {uid} ({user['role']}) submitted ID {official_id} ({rec['issuing_authority']}) for verification.",
+        event_type="id_verification.submitted",
+        recipient_role="admin",
+        organization_id=rec.get("organization_id"),
+        target_type="user",
+        target_id=uid,
+    )
+    ws_manager.broadcast_sync(event_type="id_verification.updated", payload={"user_id": uid, "status": "pending", "official_id": official_id})
+    ws_manager.broadcast_sync(event_type="notification.created", payload=notif)
+    append_chained_audit(
+        actor_id=uid,
+        actor_role=user["role"],
+        action="auth.official_id_submitted",
+        target_type="user",
+        target_id=uid,
+        after_summary=f"official_id={official_id}",
+        data_mode=mode_manager.mode,
+        ip_address=request.client.host if request.client else None,
+    )
+    return {
+        "success": True,
+        "user_id": uid,
+        "official_id": official_id,
+        "issuing_authority": rec["issuing_authority"],
+        "id_verification_status": "pending",
+    }
+
+
+@app.get("/admin/id-verifications")
+def list_official_id_verifications(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    user: Dict[str, Any] = Depends(require_roles("admin", "gov_admin", "company_admin")),
+):
+    from raksh_path.db.database import get_all_users
+    seed_default_users_to_db()
+    rows = get_all_users()
+    if user.get("role") == "company_admin" and user.get("organization_id"):
+        rows = [r for r in rows if r.get("organization_id") == user["organization_id"]]
+    if status_filter:
+        rows = [r for r in rows if r.get("id_verification_status") == status_filter]
+    else:
+        rows = [r for r in rows if r.get("official_id") or r.get("id_verification_status") != "unverified"]
+    return {
+        "success": True,
+        "verifications": [
+            {
+                "user_id": r["user_id"],
+                "display_name": r["display_name"],
+                "roles": r["roles"],
+                "organization_id": r.get("organization_id"),
+                "jurisdiction_id": r.get("jurisdiction_id"),
+                "official_id": r.get("official_id"),
+                "issuing_authority": r.get("issuing_authority"),
+                "id_verification_status": r.get("id_verification_status"),
+                "id_verification_note": r.get("id_verification_note"),
+                "verified_by": r.get("verified_by"),
+                "verified_at": r.get("verified_at"),
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.post("/admin/id-verifications/{target_user_id}/decide")
+def decide_official_id_verification(
+    target_user_id: str,
+    payload: Dict[str, Any],
+    request: Request,
+    user: Dict[str, Any] = Depends(require_roles("admin", "gov_admin", "company_admin")),
+):
+    decision = str(payload.get("decision") or "").strip().lower()
+    if decision not in ("verified", "rejected"):
+        raise HTTPException(status_code=422, detail="Decision must be 'verified' or 'rejected'.")
+    rec = get_user_record(target_user_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if user.get("role") == "company_admin" and rec.get("organization_id") != user.get("organization_id"):
+        raise HTTPException(status_code=403, detail="Cross-organization ID verification denied.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    rec["id_verification_status"] = decision
+    rec["id_verification_note"] = payload.get("note")
+    rec["verified_by"] = user["sub"]
+    rec["verified_at"] = now
+    save_user_record(rec)
+
+    from raksh_path.db.database import create_notification
+    notif = create_notification(
+        title=f"Official ID {decision}",
+        message=f"Your official ID ({rec.get('official_id') or 'N/A'}) was {decision} by {user['sub']}.",
+        event_type=f"id_verification.{decision}",
+        recipient_user_id=target_user_id,
+        recipient_role=rec["roles"][0] if rec.get("roles") else "citizen",
+        target_type="user",
+        target_id=target_user_id,
+    )
+    ws_manager.broadcast_sync(event_type="id_verification.updated", payload={"user_id": target_user_id, "status": decision})
+    ws_manager.broadcast_sync(event_type="notification.created", payload=notif)
+    append_chained_audit(
+        actor_id=user["sub"],
+        actor_role=user["role"],
+        action=f"admin.id_verification_{decision}",
+        target_type="user",
+        target_id=target_user_id,
+        after_summary=f"status={decision}",
+        data_mode=mode_manager.mode,
+        ip_address=request.client.host if request.client else None,
+    )
+    return {
+        "success": True,
+        "user_id": target_user_id,
+        "id_verification_status": decision,
+        "verified_by": user["sub"],
+        "verified_at": now,
+    }
 
 
 @app.post("/auth/token")
@@ -490,7 +723,7 @@ def get_auth_me(user: Dict[str, Any] = Depends(get_current_user)):
 @app.post("/auth/logout")
 def logout_session(user: Dict[str, Any] = Depends(get_current_user)):
     from raksh_path.core.security import revoke_token_jti
-    revoke_token_jti(user.get("jti"))
+    revoke_token_jti(user.get("jti"), user_id=user.get("sub"))
     return {"success": True, "message": "Session revoked."}
 
 
@@ -1671,18 +1904,30 @@ def civilian_sos_report(req: CivilianSOSRequest, request: Request):
         data_origin="live",
     )
 
+    sos_message = sos_res.get("message") or "DEMO ONLY: no emergency services have been contacted. If you are in danger, call 112 now."
+    is_demo_sos = bool(sos_res.get("is_demo", True))
+    real_dispatch = bool(sos_res.get("real_dispatch", False))
+
     ws_manager.broadcast_sync(
         event_type="citizen.report",
-        payload={"incident": inc_data, "sos_id": inc_id},
+        payload={
+            "incident": inc_data,
+            "sos_id": inc_id,
+            "message": sos_message,
+            "is_demo": is_demo_sos,
+            "real_dispatch": real_dispatch,
+        },
         region_id=req.region_id,
     )
 
     return {
         "success": True,
         "sos_id": inc_id,
-        "message": "Civilian SOS registered. Emergency dispatch alerted.",
         "incident": inc_data,
         **sos_res,
+        "message": sos_message,
+        "is_demo": is_demo_sos,
+        "real_dispatch": real_dispatch,
     }
 
 
@@ -1881,13 +2126,44 @@ async def create_field_report(
     return {"success": True, "report": saved}
 
 
+_REPORT_STAFF_ROLES = {
+    "field_crew", "dispatcher", "commander", "admin",
+    "transport_officer", "district_officer", "depot_manager", "gov_admin",
+    "company_admin", "safety_officer", "fleet_manager",
+}
+
+
+def _sanitize_report_for_viewer(r: Dict[str, Any], user: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Masks other citizens' identity, description, media paths, client_report_id, and exact GPS."""
+    role = user.get("role") if user else None
+    is_staff = bool(role in _REPORT_STAFF_ROLES)
+    is_owner = bool(user and user.get("sub") and r.get("reporter_id") == user.get("sub"))
+    item = dict(r)
+    if not is_staff and not is_owner:
+        if item.get("lat") is not None:
+            item["lat"] = round(float(item["lat"]), 2)
+        if item.get("lon") is not None:
+            item["lon"] = round(float(item["lon"]), 2)
+        item["gps_precision"] = "area_masked"
+        item["reporter_id"] = "redacted"
+        item["reporter_callsign"] = "Citizen"
+        item["description"] = None
+        item["photo_path"] = None
+        item["voice_note_path"] = None
+        item["verification_notes"] = None
+        item.pop("client_report_id", None)
+    return item
+
+
 @app.get("/reports/field")
 def list_field_reports_endpoint(
     region_id: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
     limit: int = Query(100, ge=1, le=500),
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ):
-    return {"success": True, "reports": list_reports(region_id=region_id, status_filter=status, limit=limit)}
+    rows = list_reports(region_id=region_id, status_filter=status, limit=limit)
+    return {"success": True, "reports": [_sanitize_report_for_viewer(r, user) for r in rows]}
 
 
 @app.post("/reports/field/{report_id}/verify")
@@ -1903,6 +2179,7 @@ def verify_field_report_endpoint(
             verifier_id=user["sub"],
             verifier_role=user["role"],
             notes=req.notes,
+            verified_water_depth_cm=req.verified_water_depth_cm,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1922,15 +2199,33 @@ def verify_field_report_endpoint(
 
 
 @app.get("/reports/ml-feedback")
-def get_ml_feedback_endpoint(limit: int = Query(100, ge=1, le=500)):
-    return {"success": True, **list_ml_feedback(limit=limit)}
+def get_ml_feedback_endpoint(
+    limit: int = Query(100, ge=1, le=500),
+    training_only: bool = Query(False),
+):
+    return {"success": True, **list_ml_feedback(limit=limit, training_only=training_only)}
 
 
 @app.get("/reports/media/{filename}")
-def get_uploaded_media(filename: str):
-    safe_path = (UPLOAD_DIR / Path(filename).name).resolve()
+def get_uploaded_media(
+    filename: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    safe_name = Path(filename).name
+    safe_path = (UPLOAD_DIR / safe_name).resolve()
     if UPLOAD_DIR.resolve() not in safe_path.parents or not safe_path.exists():
         raise HTTPException(status_code=404, detail="Media file not found")
+    role = user.get("role")
+    if role not in _REPORT_STAFF_ROLES:
+        # Non-staff citizens may only fetch media attached to their own report
+        rel = f"uploads/{safe_name}"
+        owns_media = any(
+            r.get("reporter_id") == user.get("sub")
+            and (r.get("photo_path") == rel or r.get("voice_note_path") == rel)
+            for r in list_reports(limit=500)
+        )
+        if not owns_media:
+            raise HTTPException(status_code=403, detail="Not authorized to access this media file")
     return FileResponse(safe_path)
 
 
@@ -2068,19 +2363,9 @@ def list_public_reports(
     limit: int = Query(100, ge=1, le=500),
     user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ):
-    """Public feed masks exact GPS to ~1 km (2 decimals); staff roles receive full coordinates."""
-    is_staff = bool(user and user.get("role") in ("field_crew", "dispatcher", "commander", "admin"))
+    """Public feed masks exact GPS to ~1 km (2 decimals) and redacts other citizens' PII."""
     rows = list_reports(region_id=region_id, status_filter=status, limit=limit)
-    sanitized = []
-    for r in rows:
-        item = dict(r)
-        if not is_staff:
-            if item.get("lat") is not None:
-                item["lat"] = round(float(item["lat"]), 2)
-            if item.get("lon") is not None:
-                item["lon"] = round(float(item["lon"]), 2)
-            item["gps_precision"] = "area_masked"
-        sanitized.append(item)
+    sanitized = [_sanitize_report_for_viewer(r, user) for r in rows]
     return {"success": True, "reports": sanitized}
 
 

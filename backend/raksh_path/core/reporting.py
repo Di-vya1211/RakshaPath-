@@ -159,6 +159,14 @@ def submit_field_report(
     saved = save_field_report(report)
     saved["verification_checks"] = checks
 
+    # Initialize interconnected 13-role workflow, auto-assignment & notification
+    try:
+        from raksh_path.core.workflow_engine import initialize_report_workflow
+        wf_meta = initialize_report_workflow(saved, track=report_type if report_type in ("fleet", "bus") else "standard")
+        saved.update(wf_meta)
+    except Exception as exc:
+        logger.warning("Workflow init skipped for %s: %s", saved["id"], exc)
+
     linked_incident = None
     if create_linked_incident and lat is not None and lon is not None:
         inc_id = f"INC-REP-{saved['id'].split('-')[-1]}"
@@ -213,6 +221,7 @@ def verify_field_report(
     verifier_id: str,
     verifier_role: str,
     notes: Optional[str] = None,
+    verified_water_depth_cm: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Transitions a field report to verified / rejected / duplicate.
@@ -288,11 +297,21 @@ def verify_field_report(
                     rainfall_3h_accum_mm=70.0,
                     river_surge_m=1.2,
                 )
-            observed_m = (
-                round(float(existing["water_depth_cm"]) / 100.0, 3)
-                if existing.get("water_depth_cm") is not None
-                else None
-            )
+            authorized_verifiers = {"dispatcher", "commander", "admin", "district_officer", "gov_admin"}
+            authorized_reporters = {"field_crew", "dispatcher", "commander", "admin", "district_officer", "gov_admin"}
+            is_authorized_verifier = new_status == "verified" and str(verifier_role or "").lower() in authorized_verifiers
+            reporter_is_authorized = str(existing.get("reporter_role") or "").lower() in authorized_reporters
+
+            if verified_water_depth_cm is not None and is_authorized_verifier:
+                observed_m = round(float(verified_water_depth_cm) / 100.0, 3)
+                measurement_verified = True
+            elif reporter_is_authorized and existing.get("water_depth_cm") is not None:
+                observed_m = round(float(existing["water_depth_cm"]) / 100.0, 3)
+                measurement_verified = is_authorized_verifier
+            else:
+                observed_m = None
+                measurement_verified = False
+
             save_ml_feedback_sample({
                 "report_id": report_id,
                 "region_id": region_id,
@@ -300,7 +319,7 @@ def verify_field_report(
                 "predicted_depth_m": predicted_depth_m,
                 "observed_depth_m": observed_m,
                 "vehicle_accessibility": existing.get("vehicle_accessibility"),
-                "label_verified": True,
+                "label_verified": measurement_verified,
             })
             ml_sample_recorded = True
 
@@ -341,14 +360,63 @@ def list_reports(
     return get_field_reports(region_id=region_id, status_filter=status_filter, limit=limit)
 
 
-def list_ml_feedback(limit: int = 100) -> Dict[str, Any]:
-    samples = get_ml_feedback_samples(limit=limit)
-    paired = [s for s in samples if s.get("predicted_depth_m") is not None and s.get("observed_depth_m") is not None]
+NON_TRAINING_ORIGINS = {"simulation", "demo", "synthetic", "test"}
+
+
+def _looks_like_test_marker(value: Optional[str]) -> bool:
+    if not value:
+        return False
+    s = str(value).strip().upper()
+    return s.startswith("TEST") or s.startswith("[TEST") or "TEST_" in s
+
+
+def is_training_eligible_sample(sample: Dict[str, Any], report: Optional[Dict[str, Any]] = None) -> bool:
+    """
+    Strict gate for ML training & evaluation:
+    - Excludes unverified rows (label_verified != 1) or missing observed_depth_m.
+    - Excludes TEST, simulated, demo, or synthetic rows even if marked label_verified=1.
+    """
+    if int(sample.get("label_verified") or 0) != 1:
+        return False
+    if sample.get("observed_depth_m") is None:
+        return False
+    if _looks_like_test_marker(sample.get("report_id")) or _looks_like_test_marker(sample.get("id")):
+        return False
+    if report:
+        origin = str(report.get("data_origin") or "").strip().lower()
+        if origin in NON_TRAINING_ORIGINS:
+            return False
+        for fld in ("reporter_id", "verified_by", "reporter_callsign", "description"):
+            if _looks_like_test_marker(report.get(fld)):
+                return False
+    return True
+
+
+def list_ml_feedback(limit: int = 100, verified_only: bool = False, training_only: bool = False) -> Dict[str, Any]:
+    raw_samples = get_ml_feedback_samples(limit=limit)
+    eligible: List[Dict[str, Any]] = []
+    for s in raw_samples:
+        rep = get_field_report_by_id(s["report_id"]) if s.get("report_id") else None
+        if is_training_eligible_sample(s, rep):
+            eligible.append(s)
+
+    if training_only:
+        samples = eligible
+    elif verified_only:
+        samples = [s for s in raw_samples if int(s.get("label_verified") or 0) == 1 and s.get("observed_depth_m") is not None]
+    else:
+        samples = raw_samples
+
+    # Evaluation MAE is always computed strictly on training-eligible (real, verified) samples
+    paired = [s for s in eligible if s.get("predicted_depth_m") is not None and s.get("observed_depth_m") is not None]
     mae = None
     if paired:
         mae = round(sum(abs(s["predicted_depth_m"] - s["observed_depth_m"]) for s in paired) / len(paired), 3)
     return {
         "samples_count": len(samples),
+        "total_samples": len(raw_samples),
+        "training_eligible_count": len(eligible),
+        "excluded_count": len(raw_samples) - len(eligible),
         "evaluated_pairs": len(paired),
         "observed_vs_predicted_mae_m": mae,
         "samples": samples,
